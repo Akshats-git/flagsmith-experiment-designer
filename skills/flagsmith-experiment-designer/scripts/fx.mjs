@@ -438,7 +438,9 @@ async function cmdRehearse() {
     const idleFromCreate = open && open.status === 'created' && open.name === (spec.name || spec.flag);
     if (open && (idleFromCreate || /\[rehearsal /.test(open.name || ''))) {
       // a previous rehearsal was interrupted (e.g. its shell timed out): its own experiment is safe to close
-      api('POST', envPath(key) + `experiments/${open.id}/complete/`, { rollout_decision: 'control' });
+      // a never-started experiment cannot be completed (400), but it can be deleted
+      if (open.status === 'created') api('DELETE', envPath(key) + `experiments/${open.id}/`);
+      else api('POST', envPath(key) + `experiments/${open.id}/complete/`, { rollout_decision: 'control' });
       open = findOpenExperiment(key, feat.id);
     }
     if (open) return fail(`an experiment on ${spec.flag} is already open in the rehearsal env (id ${open.id}, "${open.name}")`, 'it is not a rehearsal experiment: complete it deliberately in the dashboard or with fx finish --env rehearsal');
