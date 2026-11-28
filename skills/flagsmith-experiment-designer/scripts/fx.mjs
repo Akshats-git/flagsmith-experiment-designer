@@ -11,7 +11,9 @@
 //   fx launch --approve <hash>        production launch; refused without a passing rehearsal receipt
 //   fx readout [--env production]     honest verdict with the pre-registered rules
 //   fx finish --decision <variant|control|disable> --approve <hash> [--override "words"]
-import { execFileSync, spawn } from 'node:child_process';
+//   fx verify [--env production]      what production serves now (transient flagsmith eval probes)
+//   fx status                         where this experiment is and the next step (resume after an interruption)
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -119,6 +121,7 @@ function sampleSize(baseline, minLift) {
 }
 
 // ---------- plan ----------
+const specHash = (spec) => { const core = { ...spec }; delete core.notes; return sha(canon(core)).slice(0, 12); };
 const AGG = ['occurrence', 'count', 'sum', 'mean'];
 const DIR = ['up', 'down', 'informational'];
 const EXPECT = ['increase', 'decrease', 'not_increase', 'not_decrease'];
@@ -166,8 +169,7 @@ function cmdPlan() {
   if (!spec) return fail(`cannot read ${specPath}`, 'write the measurement plan as JSON first (see references/metrics.md)');
   const { errs, warns } = validateSpec(spec);
   if (errs.length) return fail('plan invalid', errs.join('; '), { errors: errs });
-  const core = { ...spec }; delete core.notes;
-  const hash = sha(canon(core)).slice(0, 12);
+  const hash = specHash(spec);
   let power = null;
   if (spec.power?.baseline && spec.power?.min_lift) {
     const perArm = sampleSize(spec.power.baseline, spec.power.min_lift);
@@ -555,6 +557,43 @@ async function cmdRehearse() {
   return out({ ok: passed, plan: hash, experiment_id: expId, checks: summary, receipt: passed, ...(passed ? {} : { hint: 'fix the failing check, then run fx rehearse again (it uses a fresh experiment)' }) });
 }
 
+// ---------- live check: what production actually serves, via transient `flagsmith eval` probes ----------
+// Probes are evaluated without persisting an identity and without sending exposures, so real results are untouched.
+const execFileP = (args) => new Promise((resolve) => execFile(FS, args, { encoding: 'utf8', maxBuffer: 1e6 }, (e, so) => resolve(e ? null : so)));
+async function probe(spec, key, n) {
+  const tag = `fx-probe-${Date.now().toString(36)}`;
+  const got = [];
+  for (let i = 0; i < n; i += 10) {
+    const batch = await Promise.all(Array.from({ length: Math.min(10, n - i) }, (_, j) => execFileP(['eval', spec.flag, '--identity', `${tag}-${i + j}`, '-e', key, '--json', ...projArgs(spec)])));
+    for (const b of batch) { try { got.push(JSON.parse(b)); } catch { /* failed probe */ } }
+  }
+  return got;
+}
+// expect: { running: pct } | { all: variantKey } | { disabled: true }
+function judgeLive(spec, got, expect) {
+  const arms = Object.fromEntries(['control', ...spec.variants.map((v) => v.key)].map((a) => [a, 0]));
+  let enrolled = 0;
+  for (const g of got) { if (expect.running !== undefined && !/^DEFAULT/.test(g.reason || '')) { enrolled++; arms[g.variant ?? 'control'] = (arms[g.variant ?? 'control'] || 0) + 1; } }
+  const n = got.length;
+  if (!n) return { ok: false, detail: 'no probe could be evaluated' };
+  if (expect.disabled) { const on = got.filter((g) => g.enabled).length; return { ok: on === 0, detail: `${on} of ${n} probes still see the flag enabled` }; }
+  if (expect.all !== undefined) {
+    const off = got.filter((g) => (g.variant ?? g.value) !== expect.all).length;
+    return { ok: off === 0, detail: `${n - off} of ${n} probes get ${expect.all}` };
+  }
+  const r = expect.running / 100, sd = Math.sqrt(n * r * (1 - r));
+  const inBand = Math.abs(enrolled - n * r) <= Math.max(4 * sd, 2);
+  const allArms = enrolled < 20 || Object.values(arms).every((x) => x > 0);
+  return { ok: inBand && allArms, detail: `${enrolled} of ${n} probes enrolled (${((enrolled / n) * 100).toFixed(1)}%, planned ${expect.running}%): ${Object.entries(arms).map(([a, x]) => `${a} ${x}`).join(' / ')}` };
+}
+async function liveCheck(spec, key, expect) {
+  const n = spec.live_probes ?? 300, t0 = Date.now(), maxS = spec.live_timeout_s ?? 150;
+  let v;
+  // Flagsmith Cloud serves the SDK from an environment document that can lag a write by a minute or more
+  for (;;) { v = judgeLive(spec, await probe(spec, key, n), expect); if (v.ok || (Date.now() - t0) / 1000 > maxS) break; await sleep(15000); }
+  return { ...v, waited_s: Math.round((Date.now() - t0) / 1000) };
+}
+
 // ---------- launch ----------
 async function cmdLaunch() {
   const { spec, hash } = loadPlan();
@@ -576,7 +615,11 @@ async function cmdLaunch() {
   startExperiment(key, spec, feat, id, spec.rollout_pct);
   const e = api('GET', envPath(key) + `experiments/${id}/`);
   const st = loadState(); st.experiments.production = { id, feature: feat }; writeJson(stateFile(), st);
-  return out({ ok: e.status === 'running', env: 'production', experiment_id: id, status: e.status, rollout_pct: spec.rollout_pct, rehearsal: r.experiment_id, rollback: `node fx.mjs finish --env production --decision control --approve ${hash}`, next: 'wait for the pre-registered sample size, then fx readout' });
+  const rollback = `node fx.mjs finish --env production --decision control --approve ${hash}`;
+  if (e.status !== 'running') return fail(`production experiment is ${e.status}, not running`, rollback, { experiment_id: id });
+  const live = await liveCheck(spec, key, { running: spec.rollout_pct });
+  if (!live.ok) return fail(`production is running but does not serve the planned split: ${live.detail}`, `show this to the human; to undo: ${rollback}`, { experiment_id: id, live: `✗ ${live.detail}` });
+  return out({ ok: true, env: 'production', experiment_id: id, status: e.status, rollout_pct: spec.rollout_pct, rehearsal: r.experiment_id, live: `✓ ${live.detail} (transient probes, after ${live.waited_s}s)`, rollback, next: 'wait for the pre-registered sample size, then fx readout' });
 }
 
 // ---------- readout / finish ----------
@@ -650,12 +693,55 @@ async function cmdFinish() {
   api('POST', envPath(key) + `experiments/${st.id}/complete/`, body);
   const e = api('GET', envPath(key) + `experiments/${st.id}/`);
   writeJson(path.join(STATE, `finish-${which}-${st.id}.json`), { decision, override: opt('override') || null, before: prev.status, at: new Date().toISOString() });
-  return out({ ok: e.status === 'completed', env: which, experiment_id: st.id, status: e.status, serving: decision, rollback: decision === 'control' ? null : `node fx.mjs finish --env ${which} --decision control (new experiment needed: a completed experiment cannot restart; or flip the flag in the dashboard)` });
+  const live = e.status === 'completed' ? await liveCheck(spec, key, decision === 'disable' ? { disabled: true } : { all: decision }) : null;
+  return out({ ok: e.status === 'completed' && !!live?.ok, env: which, experiment_id: st.id, status: e.status, serving: decision, ...(live ? { live: `${live.ok ? '✓' : '✗'} ${live.detail}` } : {}), rollback: decision === 'control' ? null : `node fx.mjs finish --env ${which} --decision control (new experiment needed: a completed experiment cannot restart; or flip the flag in the dashboard)` });
+}
+
+// ---------- verify / status ----------
+async function cmdVerify() {
+  const { spec } = loadPlan();
+  const which = opt('env', 'production');
+  const key = spec.envs[which];
+  const st = loadState().experiments[which];
+  if (!st) return fail(`no experiment recorded for ${which}`, 'run fx launch first');
+  const e = api('GET', envPath(key) + `experiments/${st.id}/`);
+  let expect;
+  if (e.status === 'running') expect = { running: e.experiment_rollout?.rollout_percentage ?? spec.rollout_pct };
+  else if (e.status === 'completed') {
+    const d = readJson(path.join(STATE, `finish-${which}-${st.id}.json`))?.decision;
+    if (!d) return fail(`experiment ${st.id} was completed outside fx`, 'check the dashboard');
+    expect = d === 'disable' ? { disabled: true } : { all: d };
+  } else return fail(`experiment ${st.id} is ${e.status}`, 'nothing is served to verify');
+  const live = await liveCheck(spec, key, expect);
+  return out({ ok: live.ok, env: which, experiment_id: st.id, status: e.status, live: `${live.ok ? '✓' : '✗'} ${live.detail}` });
+}
+
+function cmdStatus() {
+  const spec = readJson(opt('spec', path.join(STATE, 'spec.json')));
+  const plan = readJson(planFile());
+  const r = readJson(receiptFile());
+  const st = loadState().experiments;
+  const s = { ok: true };
+  if (!spec) return out({ ...s, stage: 'design', next: 'fx preflight, fx map, then write .fx/spec.json (references/metrics.md)' });
+  if (!plan) return out({ ...s, stage: 'design', next: 'fx plan, then GATE 1' });
+  s.plan = plan.hash; s.flag = plan.spec.flag;
+  if (specHash(spec) !== plan.hash) return out({ ...s, stage: 'design', warning: 'spec.json changed after fx plan', next: 'fx plan again and show the new hash to the human (GATE 1)' });
+  const receipt = !r ? 'none' : r.plan_hash !== plan.hash ? 'for another plan' : r.code_hash !== codeHash(plan.spec.code_root || '.') ? 'stale: code changed since the rehearsal' : 'valid';
+  s.receipt = receipt;
+  s.experiments = Object.fromEntries(Object.entries(st).map(([env, x]) => {
+    let status = '?'; try { status = api('GET', envPath(plan.spec.envs[env]) + `experiments/${x.id}/`).status; } catch { /* offline */ }
+    return [env, `${x.id} ${status}`];
+  }));
+  const prod = s.experiments.production || '';
+  if (/running/.test(prod)) return out({ ...s, stage: 'running', next: 'fx verify; fx readout --refresh once the planned sample is reached' });
+  if (/completed/.test(prod)) return out({ ...s, stage: 'finished', next: 'hand off flag cleanup (remove the flag and the losing branch in a PR)' });
+  if (receipt !== 'valid') return out({ ...s, stage: 'rehearse', next: 'fx lint, then fx rehearse (timeout >= 300 s)' });
+  return out({ ...s, stage: 'launch', next: `show the rehearsal to the human (GATE 2), then fx launch --approve ${plan.hash}` });
 }
 
 // ---------- dispatch ----------
-const table = { preflight: cmdPreflight, map: cmdMap, plan: cmdPlan, create: cmdCreate, lint: cmdLint, rehearse: cmdRehearse, launch: cmdLaunch, readout: cmdReadout, finish: cmdFinish };
-export { verdictFor, chiSquareP, sampleSize, canon, validateSpec, runLint, codeHash };
+const table = { preflight: cmdPreflight, map: cmdMap, plan: cmdPlan, create: cmdCreate, lint: cmdLint, rehearse: cmdRehearse, launch: cmdLaunch, readout: cmdReadout, finish: cmdFinish, verify: cmdVerify, status: cmdStatus };
+export { verdictFor, chiSquareP, sampleSize, canon, validateSpec, runLint, codeHash, judgeLive };
 import { pathToFileURL } from 'node:url';
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
   if (!table[cmd]) fail(`usage: fx <${Object.keys(table).join('|')}>`);
