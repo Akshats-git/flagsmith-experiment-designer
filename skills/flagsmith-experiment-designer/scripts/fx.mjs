@@ -251,12 +251,27 @@ function cmdPreflight() {
   let cfg = null;
   try { cfg = cliJson(['config']); } catch (e) { return fail('not authenticated or no project bound', 'flagsmith login (or set FLAGSMITH_API_KEY), then flagsmith init --project <p> --environment <client key>: ' + e.message); }
   const plan = readJson(planFile());
-  const envs = [];
-  for (const [name, key] of Object.entries(plan?.spec?.envs || {})) {
-    try { const w = list(api('GET', envPath(key) + 'warehouse-connections/'))[0]; envs.push({ name, key, warehouse: w ? w.status : 'none' }); }
-    catch (e) { envs.push({ name, key, warehouse: 'error', detail: e.message.slice(0, 120) }); }
-  }
-  return out({ ok: true, cli: version, project: cfg.project?.name ?? cfg.project ?? null, environment: cfg.environment?.name ?? cfg.environment ?? null, ...(envs.length ? { envs } : {}) });
+  // every environment of the bound project, with its warehouse status: the agent needs nothing else to pick envs
+  let all = [];
+  try { all = cliJson(['environment', 'list', ...projArgs(plan?.spec)]); } catch { /* fall back to the plan's keys */ }
+  const keys = all.length ? all.map((e) => ({ name: e.name, key: e.api_key, approvals: e.minimum_change_request_approvals }))
+    : Object.entries(plan?.spec?.envs || {}).map(([name, key]) => ({ name, key }));
+  const envs = keys.map(({ name, key, approvals }) => {
+    let warehouse;
+    try { warehouse = list(api('GET', envPath(key) + 'warehouse-connections/'))[0]?.status ?? 'none'; } catch (e) { warehouse = 'error: ' + e.message.slice(0, 80); }
+    return { name, key, warehouse, ...(approvals ? { change_requests: approvals } : {}) };
+  });
+  const usable = envs.filter((e) => e.warehouse === 'connected');
+  const production = usable.find((e) => /prod/i.test(e.name));
+  const rehearsal = usable.find((e) => e !== production && !/prod/i.test(e.name));
+  const problems = [];
+  if (!production) problems.push('no production environment with a connected warehouse');
+  if (!rehearsal) problems.push('no non-production environment with a connected warehouse to rehearse in');
+  if (plan) for (const [role, key] of Object.entries(plan.spec.envs)) if (all.length && !all.some((e) => e.api_key === key)) problems.push(`plan's ${role} key ${key} is not an environment of this project`);
+  const ok = problems.length === 0;
+  return out({ ok, cli: version, project: cfg.project?.name ?? cfg.project?.value ?? cfg.project ?? null, envs,
+    ...(ok ? { suggested: { rehearsal: rehearsal.key, production: production.key } } : { error: problems.join('; '), hint: 'Environment Settings > Warehouse > Enable on a non-production and on the production environment (Flagsmith-managed is fine)' }),
+    ...(envs.some((e) => e.change_requests) ? { note: 'an environment requires change-request approvals: the experiments API may still change it directly, so tell the human' } : {}) });
 }
 
 // ---------- map ----------
