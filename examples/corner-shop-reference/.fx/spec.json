@@ -17,6 +17,6 @@
   "app": { "start": "node server.js", "port": 3100, "env": { "FLAGSMITH_ENVIRONMENT_KEY": "$ENV_KEY", "FLAGSMITH_API_URL": "$API_URL", "FLAGSMITH_EVENTS_URL": "$EVENTS_URL" } },
   "drive": { "identities": 200, "session": [
     { "method": "GET", "path": "/cart" },
-    { "method": "POST", "path": "/checkout", "p": 0.5, "expects": ["order_placed"] }
+    { "method": "POST", "path": "/checkout", "p": 0.5, "expects": ["order_placed", "payment_failed"] }
   ] }
 }

@@ -21,7 +21,7 @@
   "app": { "start": "node server.js", "port": 3100, "env": { "FLAGSMITH_ENVIRONMENT_KEY": "$ENV_KEY", "FLAGSMITH_API_URL": "$API_URL", "FLAGSMITH_EVENTS_URL": "$EVENTS_URL" } },
   "drive": { "identities": 200, "session": [
     { "method": "GET",  "path": "/cart" },                                              // exposure page: no "p"
-    { "method": "POST", "path": "/checkout", "p": 0.5, "expects": ["order_placed"] }    // "p" = chance this visitor does it
+    { "method": "POST", "path": "/checkout", "p": 0.5, "expects": ["order_placed", "payment_failed"] }    // "p" = chance this visitor does it
   ] }
 }
 ```
@@ -46,3 +46,5 @@ One stable identifier for flags and events. Anonymous visitors: generate once an
 
 ## Rehearsal-only traffic
 `p` values in `drive.session` are for the rehearsal, not predictions. Use >= 0.3 for steps whose `expects` must be proven. Never drive production.
+- **Every metric is proven**: its event must be in some step's `expects` (the guardrail too: list every event a step can emit, e.g. `["order_placed", "payment_failed"]`). An event the rehearsal truly cannot cause (a refund days later) goes in `"drive": {"unverified": {"refund_issued": "emitted by a nightly job"}}` and is reported as not rehearsed.
+- **Bystanders**: `fx rehearse` also sends visitors (25% extra by default) who open only `drive.bystander_path` (default `/`) and never the exposure page. They must not be exposed. Set `bystander_path` to a page that does not show the change; `"bystanders": 0` turns it off (say why).

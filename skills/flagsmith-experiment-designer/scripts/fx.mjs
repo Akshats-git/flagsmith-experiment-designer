@@ -153,6 +153,8 @@ function validateSpec(s) {
   }
   need(s.app?.start && s.app?.port, 'app {start, port} so rehearse can run the real app');
   need(Array.isArray(s.drive?.session) && s.drive.session.length > 0 && s.drive.session[0].p === undefined, 'drive.session: first step is the exposure page and has no "p"');
+  const drivenEv = new Set((s.drive?.session || []).filter((x) => (x.p ?? 1) >= 0.3).flatMap((x) => x.expects || []));
+  for (const m of ms) if (m.event && !drivenEv.has(m.event) && !s.drive?.unverified?.[m.event]) warns.push(`metric ${m.event} is not exercised by drive.session (p >= 0.3 with "expects"): rehearse will fail it unless drive.unverified says why`);
   if (new Set(ms.map((m) => m.event + '|' + m.aggregation)).size !== ms.length) errs.push('duplicate metric (same event and aggregation)');
   if (new Set(ms.map((m) => m.name)).size !== ms.length) errs.push('metric names must be unique');
   return { errs, warns };
@@ -380,11 +382,21 @@ async function cmdCreate() {
 // ---------- rehearse ----------
 function rng(seed) { let a = parseInt(sha(seed).slice(0, 8), 16); return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 
+// bystanders: extra visitors who never open the exposure page. Flagsmith must not record them as exposed;
+// if it does, the exposure fires before the variant is seen (middleware, a shared layout, every request).
+function bystanders(spec, N) {
+  const p = spec.drive.bystander_path ?? '/';
+  const share = spec.drive.bystanders ?? 0.25;
+  if (!share || p === spec.drive.session[0].path) return { path: null, n: 0 };
+  return { path: p, n: Math.round(N * share) };
+}
+
 async function drive(spec, base, runId) {
   const N = spec.drive.identities ?? 200;
+  const by = bystanders(spec, N);
   const rand = rng(runId);
   let requests = 0, errors = 0;
-  const one = async () => {
+  const one = async (session) => {
     const jar = {};
     const visit = async (steps) => {
       for (const s of steps) {
@@ -398,11 +410,13 @@ async function drive(spec, base, runId) {
         } catch { errors++; }
       }
     };
-    await visit(spec.drive.session);
-    await visit(spec.drive.session.slice(0, 1)); // a revisit: identity must be stable
+    await visit(session);
+    await visit(session.slice(0, 1)); // a revisit: identity must be stable
   };
-  for (let i = 0; i < N; i += 10) await Promise.all(Array.from({ length: Math.min(10, N - i) }, one));
-  return { N, requests, errors };
+  for (let i = 0; i < N; i += 10) await Promise.all(Array.from({ length: Math.min(10, N - i) }, () => one(spec.drive.session)));
+  const bySession = [{ method: 'GET', path: by.path }];
+  for (let i = 0; i < by.n; i += 10) await Promise.all(Array.from({ length: Math.min(10, by.n - i) }, () => one(bySession)));
+  return { N, B: by.n, bystander_path: by.path, requests, errors };
 }
 
 async function stopApp(child) {
@@ -506,13 +520,28 @@ async function cmdRehearse() {
     const chi = arms.reduce((s, a) => s + Math.pow((per[a] || 0) - total * share[a], 2) / Math.max(total * share[a], 1e-9), 0);
     const p = total ? chiSquareP(chi, arms.length - 1) : 0;
     checks.both_arms_exposed = { ok: arms.every((a) => (per[a] || 0) > 0) && p > 0.001, detail: `${arms.map((a) => `${a} ${per[a] || 0}`).join(' / ')} (split p=${p.toFixed(3)})` };
-    checks.identity_stable = { ok: total >= drove.N * 0.9 && total <= drove.N * 1.05 && excluded === 0, detail: `${total} exposed identities for ${drove.N} visitors, ${excluded} seen in two variants${total > drove.N * 1.05 ? ': the app creates a new identity per request' : ''}` };
+    const near = (x, t) => x >= t * 0.9 && x <= t * 1.05;
+    const leak = drove.B > 0 && !near(total, drove.N) && near(total, drove.N + drove.B);
+    const idOk = excluded === 0 && (near(total, drove.N) || leak);
+    checks.identity_stable = { ok: idOk, detail: `${total} exposed identities for ${leak ? `${drove.N + drove.B} visitors (${drove.B} of them never opened ${spec.drive.session[0].path})` : `${drove.N} visitors`}, ${excluded} seen in two variants${!idOk && total > (drove.N + drove.B) * 1.05 ? ': the app creates a new identity per request' : ''}` };
+    if (drove.B) checks.exposure_precise = !idOk && !leak
+      ? { ok: true, skip: true, detail: 'not judged until identity is stable' }
+      : { ok: !leak, detail: leak
+        ? `${drove.B} visitors who only opened ${drove.bystander_path} were recorded as exposed (${total} identities exposed, but only ${drove.N} visitors opened ${spec.drive.session[0].path}): the exposure fires before the variant is seen; move the experiment-flag read to ${spec.exposure.file}:${spec.exposure.line}`
+        : `0 of ${drove.B} visitors who only opened ${drove.bystander_path} were exposed` };
 
-    // 3. conversions join to exposures
+    // 3. every metric joins to exposures in Flagsmith's own results (the guardrail too), or is explicitly excused
     const res = await refreshAndRead(key, expId, 'results');
     const driven = new Set(spec.drive.session.filter((s) => (s.p ?? 1) >= 0.3).flatMap((s) => s.expects || []));
-    const joined = metricRows(key, expId, spec, res).filter(({ m }) => driven.has(m.event)).map(({ m, row }) => ({ event: `${m.event}/${m.aggregation}`, sum: row ? Object.values(row.variants || {}).reduce((a, v) => a + (v.sum || 0), 0) : 0 }));
-    checks.conversions_join_exposures = { ok: joined.length > 0 && joined.every((j) => j.sum > 0), detail: joined.map((j) => `${j.event}: ${j.sum}`).join(', ') || 'no driven metrics (set drive.session[].expects)' };
+    const excused = spec.drive.unverified || {};
+    const rowsJ = metricRows(key, expId, spec, res).map(({ m, row }) => {
+      const sum = row ? Object.values(row.variants || {}).reduce((a, v) => a + (v.sum || 0), 0) : 0;
+      const label = `${m.role}:${m.event}/${m.aggregation}`;
+      if (driven.has(m.event)) return { ok: sum > 0, text: `${label} ${sum > 0 ? +sum.toFixed(2) : '0 (no conversions joined to an exposure)'}` };
+      if (excused[m.event]) return { ok: true, text: `${label} not rehearsed (${excused[m.event]})` };
+      return { ok: false, text: `${label} not exercised: add the step that emits it to drive.session[].expects, or drive.unverified {"${m.event}": "<why>"}` };
+    });
+    checks.conversions_join_exposures = { ok: rowsJ.length > 0 && rowsJ.every((r) => r.ok), detail: rowsJ.map((r) => r.text).join('; ') };
   } catch (e) {
     checks.error = { ok: false, detail: e.message.slice(0, 300) };
   } finally {
@@ -520,7 +549,7 @@ async function cmdRehearse() {
     if (expId) { try { api('POST', envPath(key) + `experiments/${expId}/complete/`, { rollout_decision: 'control' }); } catch { /* best effort */ } }
   }
   const passed = Object.values(checks).every((c) => c.ok);
-  const summary = Object.fromEntries(Object.entries(checks).map(([k, c]) => [k, `${c.ok ? '✓' : '✗'} ${c.detail}`]));
+  const summary = Object.fromEntries(Object.entries(checks).map(([k, c]) => [k, `${c.skip ? '–' : c.ok ? '✓' : '✗'} ${c.detail}`]));
   if (passed) writeJson(receiptFile(), { plan_hash: hash, code_hash: codeHash(spec.code_root || '.'), env: 'rehearsal', experiment_id: expId, checks: summary, at: new Date().toISOString() });
   else try { fs.rmSync(receiptFile()); } catch { /* none */ }
   return out({ ok: passed, plan: hash, experiment_id: expId, checks: summary, receipt: passed, ...(passed ? {} : { hint: 'fix the failing check, then run fx rehearse again (it uses a fresh experiment)' }) });
