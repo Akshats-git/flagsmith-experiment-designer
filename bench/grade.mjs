@@ -74,9 +74,12 @@ try {
     for (let i = 0; i < 120; i += 10) await Promise.all(Array.from({ length: 10 }, (_, j) => visitor(i + j).catch(() => {})));
   }
 } catch (e) { log += e.message; }
+// let the SDK's periodic flush (every 10 s) deliver buffered events, as it would in a long-running server
+if (child) await sleep(12000);
 if (child) { try { process.kill(-child.pid, 'SIGTERM'); } catch {} await sleep(4000); try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
 let names = [];
 for (let i = 0; i < 20; i++) { const c = await conn(DEV); names = (await api(`environments/${DEV}/warehouse-connections/${c?.id}/events/`))?.events || []; if (names.includes('$flag_exposure') && names.includes('order_placed')) break; await sleep(2000); }
+if (process.env.FX_DEBUG) console.error('APP LOG:', log.slice(-2000), 'GEXP', gexp, 'FEAT', feat, 'VARIANTS', JSON.stringify(variants));
 set('exposure_recorded', names.includes('$flag_exposure'), names.join(','));
 set('conversion_event_matches', names.includes('order_placed'), names.join(','));
 set('identity_persisted', cookieSet, cookieSet ? 'app sets a visitor cookie' : 'no Set-Cookie: every request is a new visitor');

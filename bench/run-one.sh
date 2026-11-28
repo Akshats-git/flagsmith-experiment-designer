@@ -12,7 +12,7 @@ RUN="$RUNS/$SCENARIO-$MODE-$N"; rm -rf "$RUN"; mkdir -p "$RUN"
 P=$(node "$ROOT/bench/new-project.mjs")
 j() { echo "$P" | python3 -c "import sys,json;print(json.load(sys.stdin)['$1'])"; }
 DEV=$(j dev); PROD=$(j prod); NAME=$(j project); KEY=$(j api_key)
-cp -r "$ROOT/examples/$APP" "$RUN/app"; rm -rf "$RUN/app/.fx" "$RUN/app/flagsmith.json"
+cp -r "$ROOT/examples/$APP" "$RUN/app"; rm -rf "$RUN/app/.fx" "$RUN/app/flagsmith.json" "$RUN/app/README.md" "$RUN/app/analytics.log"   # the README describes the bug: neither arm may read it
 if [ "$MODE" = with ]; then mkdir -p "$RUN/app/.claude/skills"; cp -r "$ROOT/skills/flagsmith-experiment-designer" "$RUN/app/.claude/skills/"; fi
 export FLAGSMITH_API_URL=http://localhost:8000
 export "FLAGSMITH_API_KEY_localhost_8000=$KEY"
