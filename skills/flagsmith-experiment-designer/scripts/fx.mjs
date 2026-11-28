@@ -434,7 +434,9 @@ async function cmdRehearse() {
   try {
     // a fresh experiment per rehearsal: a completed experiment cannot be restarted
     let open = findOpenExperiment(key, feat.id);
-    if (open && /\[rehearsal /.test(open.name || '')) {
+    // fx create leaves an idle (never started) experiment at 0%: the rehearsal replaces it with its own
+    const idleFromCreate = open && open.status === 'created' && open.name === (spec.name || spec.flag);
+    if (open && (idleFromCreate || /\[rehearsal /.test(open.name || ''))) {
       // a previous rehearsal was interrupted (e.g. its shell timed out): its own experiment is safe to close
       api('POST', envPath(key) + `experiments/${open.id}/complete/`, { rollout_decision: 'control' });
       open = findOpenExperiment(key, feat.id);
