@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { verdictFor, chiSquareP, sampleSize, canon, validateSpec, runLint } from '../skills/flagsmith-experiment-designer/scripts/fx.mjs';
+import { verdictFor, chiSquareP, sampleSize, canon, validateSpec, runLint, codeHash } from '../skills/flagsmith-experiment-designer/scripts/fx.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FX = path.join(here, '../skills/flagsmith-experiment-designer/scripts/fx.mjs');
@@ -109,4 +109,24 @@ test('lint catches wrong-case events, plain getFlags, and missing events config'
 test('lint passes on the reference solution', () => {
   const prev = process.cwd(); process.chdir(path.join(here, '../examples/corner-shop-reference'));
   try { const bad = runLint(goodSpec()).filter((c) => !c.ok); assert.deepEqual(bad, []); } finally { process.chdir(prev); }
+});
+
+test('code hash covers templates and manifests, not logs', () => {
+  const root = tmpRepo({ 'srv.js': 'x', 'views/cart.ejs': '<p>a</p>', 'package.json': '{}', 'analytics.log': '1' });
+  const h = codeHash(root);
+  fs.writeFileSync(path.join(root, 'analytics.log'), '2'); assert.equal(codeHash(root), h);
+  fs.writeFileSync(path.join(root, 'views/cart.ejs'), '<p>b</p>'); const h2 = codeHash(root); assert.notEqual(h2, h);
+  fs.writeFileSync(path.join(root, 'package.json'), '{"a":1}'); assert.notEqual(codeHash(root), h2);
+});
+
+test('lint ignores the installed skill itself (.claude/skills)', () => {
+  const spec = goodSpec(); spec.exposure = { file: 'srv.js', line: 1 }; spec.code_root = '.';
+  const skill = fs.readFileSync(FX, 'utf8');
+  const root = tmpRepo({ 'srv.js': "track('order_placed');", '.claude/skills/x/scripts/fx.mjs': skill });
+  const prev = process.cwd(); process.chdir(root);
+  try {
+    const c = Object.fromEntries(runLint(spec).map((x) => [x.id, x]));
+    assert.equal(c.events_enabled.ok, false, 'the skill script must not satisfy lint');
+    assert.equal(c.conversion_tracked.ok, false);
+  } finally { process.chdir(prev); }
 });

@@ -18,7 +18,9 @@ import crypto from 'node:crypto';
 
 const FS = process.env.FLAGSMITH_BIN || 'flagsmith';
 const STATE = process.env.FX_STATE_DIR || '.fx';
-const SRC_EXT = /\.(mjs|cjs|js|jsx|ts|tsx|py)$/;
+const SRC_EXT = /\.(mjs|cjs|js|jsx|ts|tsx|py|vue|svelte|astro)$/;
+// the receipt's code hash also covers what renders the variant and what the app depends on
+const HASH_EXT = /\.(mjs|cjs|js|jsx|ts|tsx|py|vue|svelte|astro|ejs|hbs|handlebars|njk|pug|html|erb|jinja|j2|rb|go|php|java|kt|cs)$|^(package\.json|requirements\.txt|pyproject\.toml|Gemfile|go\.mod)$/;
 const SKIP_DIR = new Set(['node_modules', '.git', '.fx', 'dist', 'build', '.venv', '__pycache__', '.next']);
 
 // ---------- output / args ----------
@@ -72,16 +74,16 @@ const loadPlan = () => {
 const loadState = () => readJson(stateFile(), { experiments: {} });
 
 // ---------- source scanning ----------
-function walk(root, fn) {
+function walk(root, fn, ext = SRC_EXT) {
   for (const e of fs.readdirSync(root, { withFileTypes: true })) {
-    if (e.isDirectory()) { if (!SKIP_DIR.has(e.name)) walk(path.join(root, e.name), fn); }
-    else if (SRC_EXT.test(e.name)) fn(path.join(root, e.name));
+    if (e.isDirectory()) { if (!SKIP_DIR.has(e.name) && !e.name.startsWith('.')) walk(path.join(root, e.name), fn, ext); }
+    else if (ext.test(e.name)) fn(path.join(root, e.name));
   }
 }
-const sourceFiles = (root) => { const r = []; walk(root, (f) => r.push(f)); return r.sort(); };
+const sourceFiles = (root, ext = SRC_EXT) => { const r = []; walk(root, (f) => r.push(f), ext); return r.sort(); };
 const codeHash = (root) => {
   const h = crypto.createHash('sha256');
-  for (const f of sourceFiles(root)) { h.update(path.relative(root, f)); h.update(fs.readFileSync(f)); }
+  for (const f of sourceFiles(root, HASH_EXT)) { h.update(path.relative(root, f)); h.update(fs.readFileSync(f)); }
   return h.digest('hex').slice(0, 16);
 };
 
@@ -609,7 +611,7 @@ async function cmdFinish() {
 
 // ---------- dispatch ----------
 const table = { preflight: cmdPreflight, map: cmdMap, plan: cmdPlan, create: cmdCreate, lint: cmdLint, rehearse: cmdRehearse, launch: cmdLaunch, readout: cmdReadout, finish: cmdFinish };
-export { verdictFor, chiSquareP, sampleSize, canon, validateSpec, runLint };
+export { verdictFor, chiSquareP, sampleSize, canon, validateSpec, runLint, codeHash };
 import { pathToFileURL } from 'node:url';
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
   if (!table[cmd]) fail(`usage: fx <${Object.keys(table).join('|')}>`);
