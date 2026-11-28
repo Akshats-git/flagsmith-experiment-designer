@@ -523,7 +523,9 @@ async function cmdLaunch() {
   const w = await warehouseOk(key);
   if (!w.ok) return fail(`production warehouse is ${w.detail}`, 'enable it in Environment Settings > Warehouse');
   const feat = ensureFeature(spec);
-  let open = findOpenExperiment(key, feat.id);
+  const open = findOpenExperiment(key, feat.id);
+  // never take over an experiment a person (or another plan) started on this flag
+  if (open && open.name !== (spec.name || spec.flag)) return fail(`production already has an open experiment on ${spec.flag} that this plan did not create (id ${open.id}, "${open.name}")`, 'leave it alone: ask the human whether to finish it in the dashboard first; fx will not change it');
   const id = open?.id ?? createExperiment(key, spec, feat);
   startExperiment(key, spec, feat, id, spec.rollout_pct);
   const e = api('GET', envPath(key) + `experiments/${id}/`);
