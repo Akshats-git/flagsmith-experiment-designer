@@ -17,13 +17,16 @@ DEV=$(j dev); PROD=$(j prod); NAME=$(j project)
 export FLAGSMITH_API_URL=http://localhost:8000 "FLAGSMITH_API_KEY_localhost_8000=$(j api_key)"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 for d in good bad leaky typo; do cp -r "$ROOT/examples/corner-shop-reference" "$W/$d"; done
-for d in good bad leaky typo; do
+for d in login naive; do cp -r "$ROOT/examples/corner-shop-login-reference" "$W/$d"; done
+for d in good bad leaky typo login naive; do
   (cd "$W/$d" && rm -f .fx/receipt.json .fx/plan.json .fx/state.json flagsmith.json && flagsmith init --project "$NAME" --environment "$DEV" >/dev/null 2>&1
    sed -i "s/ctgNwpEYzPkFMvh5fbdU9j/$DEV/; s/43bWvrhtBjKxgFJ8SR3Pek/$PROD/" .fx/spec.json)
 done
 sed -i "/Set-Cookie/d" "$W/bad/server.js"; sed -i 's/"line": 37/"line": 36/' "$W/bad/.fx/spec.json"   # the classic bug: id never persisted
 # over-exposure: the experiment flag is read on EVERY request (e.g. in middleware), not where the bar is seen
 sed -i "/Set-Cookie/a\\    await flagsmith.getExperimentFlag('cart_progress_bar', uid).catch(() => {});" "$W/leaky/server.js"; sed -i 's/"line": 37/"line": 38/' "$W/leaky/.fx/spec.json"
+# sign-in scenario, naive: exposure under the anonymous id, orders mirrored under the account id the app logs
+sed -i 's/if (props.anonId) flagsmith.trackEvent(event, { identifier: props.anonId/if (props.userId || props.anonId) flagsmith.trackEvent(event, { identifier: props.userId ?? props.anonId/' "$W/naive/analytics.js"
 # a conversion event whose case differs from the metric (Flagsmith silently ignores it)
 sed -i "s/track('order_placed'/track('Order_Placed'/" "$W/typo/server.js"
 
@@ -69,5 +72,15 @@ cd "$W/typo"
 node "$FX" plan >/dev/null
 expect "lint catches a conversion event with the wrong case" "not d['ok'] and any('different case' in c for c in d['checks'])" "$(node "$FX" lint)"
 expect "rehearsal refuses to run while lint fails" "not d['ok'] and 'lint' in d['error']" "$(node "$FX" rehearse)"
+
+cd "$W/login"
+node "$FX" plan >/dev/null
+expect "map flags the anonymous-vs-account id switch" "d['identity_switch'] is not None" "$(node "$FX" map)"
+expect "sign-in scenario: rehearsal passes with one id across sign-in" "d['ok'] and d['receipt']" "$(node "$FX" rehearse)"
+
+cd "$W/naive"
+node "$FX" plan >/dev/null
+NR=$(node "$FX" rehearse); expect "sign-in scenario: rehearsal REFUSES conversions mirrored under the account id" "not d['ok'] and d['checks']['conversions_join_exposures'].startswith('✗') and d['checks']['identity_stable'].startswith('✓')" "$NR"
+echo "$NR" | python3 -c "import sys,json;c=json.load(sys.stdin)['checks'];[print('      ',k,c[k]) for k in ('identity_stable','conversions_join_exposures')]"
 
 echo "---- $PASS passed, $FAILN failed"; [ "$FAILN" = 0 ]

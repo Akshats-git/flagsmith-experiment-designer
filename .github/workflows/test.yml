@@ -16,8 +16,8 @@ jobs:
         with: { node-version: 22 }
       - name: Install Flagsmith CLI
         run: curl -fsSL https://get.flagsmith.com | sh && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Install the reference app's dependencies
-        run: npm install --prefix examples/corner-shop-reference
+      - name: Install the reference apps' dependencies
+        run: npm install --prefix examples/corner-shop-reference && npm install --prefix examples/corner-shop-login-reference
       - name: Start a local Flagsmith
         run: |
           eval "$(bench/bootstrap-local.sh | grep '^export' )"
