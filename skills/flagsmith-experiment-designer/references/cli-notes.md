@@ -8,3 +8,6 @@
 - `warehouse-connections/<id>/events/` lists distinct event names received (cumulative: a name seen in the past still shows). `total_events_received` on the connection is what `fx rehearse` watches to know this run's events landed.
 - Self-hosted warehouse: `{"warehouse_type":"postgres","config":{"source":"flagsmith_database"}}` (the `flagsmith` type is Cloud-only).
 - `flagsmith api` error bodies are printed before the CLI's own error line: read both.
+
+- A never-started experiment cannot be completed (`/complete/` returns 400); delete it instead (`DELETE .../experiments/<id>/`). `fx rehearse` does this for the idle experiment `fx create` leaves.
+- Flagsmith Cloud (verified Nov 28): the managed warehouse received rehearsal events within the same run; a 200-visitor rehearsal takes about 50-65 s end to end.
