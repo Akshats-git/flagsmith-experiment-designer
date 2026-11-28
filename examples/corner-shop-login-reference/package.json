@@ -1,0 +1,13 @@
+{
+  "name": "corner-shop-login-reference",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "description": "corner-shop-login, correctly instrumented (used by the e2e test)",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@flagsmith/nodejs": "^9.5.0"
+  }
+}
