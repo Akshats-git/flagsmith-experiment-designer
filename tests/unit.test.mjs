@@ -145,3 +145,12 @@ test('live check: enrolment band, both arms, and post-finish states', () => {
   assert.equal(judgeLive(s, all, { all: 'control' }).ok, false);
   assert.equal(judgeLive(s, mk(50, () => ({ enabled: false })), { disabled: true }).ok, true);
 });
+
+test('map flags events tracked under two ids (anonymous then logged in)', () => {
+  const root = tmpRepo({ 'a.js': "const anonId = cookies.anon;\ntrack('cart_viewed', { anonId });\nconst userId = cookies.user;\ntrack('order_placed', { userId, amount: 5 });\nres.setHeader('Set-Cookie', 'anon='+anonId);" });
+  const r = JSON.parse(execFileSync('node', [FX, 'map', '--root', root]));
+  assert.ok(r.identity_switch);
+  assert.deepEqual(r.identity_switch.ids, { anonId: ['cart_viewed'], userId: ['order_placed'] });
+  const one = tmpRepo({ 'a.js': "track('cart_viewed', { uid });\ntrack('order_placed', { uid, amount: 5 });" });
+  assert.equal(JSON.parse(execFileSync('node', [FX, 'map', '--root', one])).identity_switch, null);
+});

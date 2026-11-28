@@ -294,7 +294,8 @@ function cmdMap() {
   const minVer = { '@flagsmith/flagsmith': '12.4.0', '@flagsmith/nodejs': '9.1.0' };
   if (sdk && minVer[sdk.name]) events_capable = { min: minVer[sdk.name], have: sdk.version };
   const reTrack = /\b(?:[A-Za-z_$][\w$]*\.)?(track|capture|trackEvent|logEvent|track_event)\s*\(\s*(['"`])([^'"`]+)\2\s*(?:,\s*([^)]*))?\)/;
-  const reId = /\b(uid|userId|user_id|visitorId|visitor_id|anonId|anon_id|sessionId|session_id|customerId|distinctId)\b\s*=\s*([^;]+)/;
+  const reId = /\b(uid|userId|user_id|visitorId|visitor_id|anonId|anon_id|sessionId|session_id|customerId|distinctId|accountId|account_id)\b\s*=\s*([^;]+)/;
+  const reIdName = /\b(uid|userId|user_id|visitorId|visitor_id|anonId|anon_id|sessionId|session_id|customerId|distinctId|accountId|account_id)\b/;
   const reUnstable = /(\|\||\?\?|\bor\b).*(uuid|random|nanoid|Date\.now|uuid4)/i;
   const rePersist = /(Set-Cookie|res\.cookie|setCookie|localStorage\.setItem|document\.cookie\s*=|session\[|sessionStorage\.setItem)/i;
   const reRoute = /(?:pathname|req\.url|\bpath)\s*===?\s*['"]([^'"]+)['"]|\b(?:app|router)\.(get|post|put|delete|patch)\(\s*['"]([^'"]+)['"]/;
@@ -304,7 +305,7 @@ function cmdMap() {
     if (hints.length) { const score = hints.reduce((n, h) => n + (lower.split(h).length - 1), 0); if (score) render.push({ file: rel(f), score }); }
     lines.forEach((ln, i) => {
       const t = ln.match(reTrack);
-      if (t) analytics.push({ event: t[3], at: `${rel(f)}:${i + 1}`, value_key: (t[4] || '').match(/\b(amount|value|price|total|revenue|qty|quantity)\b/i)?.[1] || null, via_flagsmith: /flagsmith/i.test(ln) });
+      if (t) analytics.push({ event: t[3], at: `${rel(f)}:${i + 1}`, value_key: (t[4] || '').match(/\b(amount|value|price|total|revenue|qty|quantity)\b/i)?.[1] || null, id_key: (t[4] || '').match(reIdName)?.[1] || null, via_flagsmith: /flagsmith/i.test(ln) });
       const id = ln.match(reId);
       if (id && !/^\s*(\/\/|#)/.test(ln)) identity.push({ at: `${rel(f)}:${i + 1}`, expr: ln.trim().slice(0, 110), unstable: reUnstable.test(id[2]) });
       const r = ln.match(reRoute);
@@ -313,11 +314,15 @@ function cmdMap() {
     });
   }
   const unstable = identity.filter((x) => x.unstable);
+  // events tracked under different ids (anonymous before login, account after): exposures and conversions will not join
+  const byId = {};
+  for (const a of analytics) if (a.id_key) (byId[a.id_key] ||= new Set()).add(a.event);
+  const identity_switch = Object.keys(byId).length > 1 ? { ids: Object.fromEntries(Object.entries(byId).map(([k, v]) => [k, [...v]])), why: 'events are tracked under more than one id (e.g. anonymous before login, account after). Use ONE id for the exposure and every metric: the one that exists at the exposure point and survives login. Mirror conversions to Flagsmith with that id, even where the app logs another' } : null;
   return out({
     ok: true, files: files.length, sdk, ...(events_capable ? { events_capable } : {}),
     analytics: analytics.slice(0, 30), identity: identity.slice(0, 8),
     identity_risk: unstable.length && !persists ? { at: unstable[0].at, why: 'identity is generated per request and never persisted (no cookie/storage write found): exposures and conversions will not join' } : null,
-    routes: routes.slice(0, 20), render_candidates: render.sort((a, b) => b.score - a.score).slice(0, 6),
+    identity_switch, routes: routes.slice(0, 20), render_candidates: render.sort((a, b) => b.score - a.score).slice(0, 6),
   });
 }
 
