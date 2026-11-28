@@ -1,0 +1,9 @@
+{
+  "name": "corner-shop-login",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "description": "Corner shop with sign-in before checkout: the harder benchmark scenario for flagsmith-experiment-designer",
+  "scripts": { "start": "node server.js" },
+  "dependencies": {}
+}
