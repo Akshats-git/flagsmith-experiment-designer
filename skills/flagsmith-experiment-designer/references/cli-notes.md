@@ -11,3 +11,5 @@
 
 - A never-started experiment cannot be completed (`/complete/` returns 400); delete it instead (`DELETE .../experiments/<id>/`). `fx rehearse` does this for the idle experiment `fx create` leaves.
 - Flagsmith Cloud (verified Nov 28): the managed warehouse received rehearsal events within the same run; a 200-visitor rehearsal takes about 50-65 s end to end.
+- `flagsmith eval <flag> --identity <id> -e <client key> --json` is transient by default (no identity stored, no exposure sent) and reports `variant` and `reason`: `DEFAULT` = not enrolled, `TARGETING_MATCH; segment=experiment-<id>-rollout` = enrolled in control, `SPLIT; weight=..` = enrolled in a variant. After `complete` with control every identity gets `STATIC` control; with a variant, `SPLIT` to that variant. `fx launch`/`finish`/`verify` sample 300 such probes to check what production really serves.
+- Creating an experiment needs `experiment_rollout` in the POST body even at 0%.
