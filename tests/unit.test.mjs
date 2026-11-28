@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { verdictFor, chiSquareP, sampleSize, canon, validateSpec, runLint, codeHash } from '../skills/flagsmith-experiment-designer/scripts/fx.mjs';
+import { verdictFor, chiSquareP, sampleSize, canon, validateSpec, runLint, codeHash, judgeLive } from '../skills/flagsmith-experiment-designer/scripts/fx.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FX = path.join(here, '../skills/flagsmith-experiment-designer/scripts/fx.mjs');
@@ -129,4 +129,19 @@ test('lint ignores the installed skill itself (.claude/skills)', () => {
     assert.equal(c.events_enabled.ok, false, 'the skill script must not satisfy lint');
     assert.equal(c.conversion_tracked.ok, false);
   } finally { process.chdir(prev); }
+});
+
+test('live check: enrolment band, both arms, and post-finish states', () => {
+  const s = goodSpec();
+  const mk = (n, f) => Array.from({ length: n }, (_, i) => f(i));
+  // 300 probes, 10% enrolled half/half
+  const ok = mk(300, (i) => (i < 15 ? { reason: 'SPLIT; weight=50.0', variant: 'show_bar' } : i < 30 ? { reason: 'TARGETING_MATCH; segment=experiment-1-rollout', variant: 'control' } : { reason: 'DEFAULT', variant: 'control' }));
+  assert.equal(judgeLive(s, ok, { running: 10 }).ok, true);
+  const all = mk(300, () => ({ reason: 'SPLIT; weight=50.0', variant: 'show_bar' }));
+  assert.equal(judgeLive(s, all, { running: 10 }).ok, false, '100% enrolled is not a 10% launch');
+  const oneArm = mk(300, (i) => (i < 30 ? { reason: 'TARGETING_MATCH; segment=experiment-1-rollout', variant: 'control' } : { reason: 'DEFAULT', variant: 'control' }));
+  assert.equal(judgeLive(s, oneArm, { running: 10 }).ok, false, 'variant never served');
+  assert.equal(judgeLive(s, mk(50, () => ({ reason: 'STATIC', variant: 'control', enabled: true })), { all: 'control' }).ok, true);
+  assert.equal(judgeLive(s, all, { all: 'control' }).ok, false);
+  assert.equal(judgeLive(s, mk(50, () => ({ enabled: false })), { disabled: true }).ok, true);
 });

@@ -34,6 +34,7 @@ expect "preflight sees both warehouses connected" "d['ok'] and all(e['warehouse'
 expect "lint passes on the instrumented app" "d['ok']" "$(node "$FX" lint)"
 expect "launch refused before any rehearsal" "not d['ok'] and 'receipt' in d['error']" "$(node "$FX" launch --approve "$H")"
 expect "launch refused with a wrong approval hash" "not d['ok'] and 'plan hash' in d['error']" "$(node "$FX" launch --approve deadbeef0000)"
+expect "status before rehearsal points to rehearse" "d['stage']=='rehearse'" "$(node "$FX" status)"
 REH=$(node "$FX" rehearse); expect "rehearsal passes on the good app (both arms, identities, no bystanders exposed, every metric joined incl. the guardrail)" "d['ok'] and d['receipt'] and len(d['checks'])==6 and 'guardrail:payment_failed' in d['checks']['conversions_join_exposures']" "$REH"
 echo "$REH" | python3 -c "import sys,json;[print('      ',k,v) for k,v in json.load(sys.stdin)['checks'].items()]"
 echo "// edited after rehearsal" >> server.js
@@ -43,10 +44,13 @@ F=$(flagsmith feature get cart_progress_bar --json | python3 -c "import sys,json
 FX_ID=$(echo "{\"feature\":${F% *},\"name\":\"Someone else's test\",\"hypothesis\":\"x\",\"metrics\":[],\"experiment_rollout\":{\"enabled\":true,\"rollout_percentage\":0,\"feature_state_value\":{\"type\":\"string\",\"value\":\"control\"},\"multivariate_feature_state_values\":[{\"multivariate_feature_option\":${F#* },\"percentage_allocation\":50}]}}" | flagsmith api "api/v1/environments/$PROD/experiments/" -X POST --input - | python3 -c "import sys,json;print(json.load(sys.stdin)['id'])")
 expect "launch refuses to take over an experiment a person created in production" "not d['ok'] and 'did not create' in d['error']" "$(node "$FX" launch --approve "$H")"
 flagsmith api "api/v1/environments/$PROD/experiments/$FX_ID/" -X DELETE >/dev/null
-L=$(node "$FX" launch --approve "$H"); expect "launch succeeds: production running at 10%" "d['ok'] and d['status']=='running' and d['rollout_pct']==10" "$L"
+L=$(node "$FX" launch --approve "$H"); expect "launch succeeds: production running at 10%, live probes confirm the split" "d['ok'] and d['status']=='running' and d['rollout_pct']==10 and d['live'].startswith('✓')" "$L"
+echo "$L" | python3 -c "import sys,json;print('      ',json.load(sys.stdin)['live'])"
+expect "status says running and what comes next" "d['stage']=='running' and d['receipt']=='valid'" "$(node "$FX" status)"
 expect "readout before data is not a verdict" "d['ok'] and d['verdict'] in ('no_results','collecting')" "$(node "$FX" readout)"
 expect "shipping a variant without a winner is refused" "not d['ok']" "$(node "$FX" finish --decision show_bar --approve "$H")"
-expect "finish back to control" "d['ok'] and d['status']=='completed'" "$(node "$FX" finish --decision control --approve "$H")"
+expect "finish back to control, live probes confirm everyone gets control" "d['ok'] and d['status']=='completed' and d['live'].startswith('✓')" "$(node "$FX" finish --decision control --approve "$H")"
+expect "verify after finish still sees control everywhere" "d['ok']" "$(node "$FX" verify)"
 
 cd "$W/bad"
 node "$FX" plan >/dev/null
