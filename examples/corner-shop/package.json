@@ -1,0 +1,9 @@
+{
+  "name": "corner-shop",
+  "private": true,
+  "type": "module",
+  "version": "1.0.0",
+  "description": "Tiny server-rendered shop used to demo the flagsmith-experiment-designer skill",
+  "scripts": { "start": "node server.js" },
+  "dependencies": {}
+}

@@ -1,0 +1,22 @@
+{
+  "name": "Free-shipping progress bar",
+  "flag": "cart_progress_bar",
+  "control": "control",
+  "variants": [{ "key": "show_bar", "value": "show_bar" }],
+  "hypothesis": "Showing a free-shipping progress bar in the cart raises completed orders by 10% (relative) within 14 days",
+  "split_pct": 50,
+  "rollout_pct": 10,
+  "exposure": { "file": "server.js", "line": 37 },
+  "metrics": [
+    { "name": "Order placed", "event": "order_placed", "aggregation": "occurrence", "direction": "up", "expected_direction": "increase", "role": "primary" },
+    { "name": "Order value", "event": "order_placed", "aggregation": "mean", "direction": "up", "expected_direction": "increase", "role": "value", "value_field": "amount" },
+    { "name": "Payment failed", "event": "payment_failed", "aggregation": "occurrence", "direction": "down", "expected_direction": "not_increase", "role": "guardrail" }
+  ],
+  "power": { "baseline": 0.25, "min_lift": 0.1, "daily_visitors": 400 },
+  "envs": { "rehearsal": "ctgNwpEYzPkFMvh5fbdU9j", "production": "43bWvrhtBjKxgFJ8SR3Pek" },
+  "app": { "start": "node server.js", "port": 3100, "env": { "FLAGSMITH_ENVIRONMENT_KEY": "$ENV_KEY", "FLAGSMITH_API_URL": "$API_URL", "FLAGSMITH_EVENTS_URL": "$EVENTS_URL" } },
+  "drive": { "identities": 200, "session": [
+    { "method": "GET", "path": "/cart" },
+    { "method": "POST", "path": "/checkout", "p": 0.5, "expects": ["order_placed"] }
+  ] }
+}

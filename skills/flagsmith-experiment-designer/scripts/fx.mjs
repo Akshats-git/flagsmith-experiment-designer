@@ -1,0 +1,611 @@
+#!/usr/bin/env node
+// fx: helper for the flagsmith-experiment-designer skill.
+// Node 18+, no dependencies. Every command prints ONE JSON line; exit code 0 = ok, 1 = refused/failed.
+//
+//   fx preflight                      read-only: CLI, project, environments, warehouse status
+//   fx map [--hint a,b]               read-only: SDK, identity, existing analytics events, routes
+//   fx plan --spec .fx/spec.json      validate the measurement plan, size the test, print its hash
+//   fx create --env rehearsal|production   idempotent: flag, keyed variants, metrics, experiment (0%)
+//   fx lint                           static checks of the instrumented code against the plan
+//   fx rehearse                       run the REAL app against a rehearsal env, check what Flagsmith recorded
+//   fx launch --approve <hash>        production launch; refused without a passing rehearsal receipt
+//   fx readout [--env production]     honest verdict with the pre-registered rules
+//   fx finish --decision <variant|control|disable> --approve <hash> [--override "words"]
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const FS = process.env.FLAGSMITH_BIN || 'flagsmith';
+const STATE = process.env.FX_STATE_DIR || '.fx';
+const SRC_EXT = /\.(mjs|cjs|js|jsx|ts|tsx|py)$/;
+const SKIP_DIR = new Set(['node_modules', '.git', '.fx', 'dist', 'build', '.venv', '__pycache__', '.next']);
+
+// ---------- output / args ----------
+const out = (o, code) => {
+  fs.writeSync(1, JSON.stringify(o) + '\n');
+  process.exit(code ?? (o.ok === false ? 1 : 0));
+};
+const fail = (error, hint, extra = {}) => out({ ok: false, error, ...(hint ? { hint } : {}), ...extra }, 1);
+const argv = process.argv.slice(2);
+const cmd = argv[0];
+const opt = (name, dflt) => {
+  const i = argv.indexOf('--' + name);
+  return i >= 0 && argv[i + 1] !== undefined && !argv[i + 1].startsWith('--') ? argv[i + 1] : dflt;
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
+// canonical JSON: keys sorted at every depth, so the plan hash covers every field
+const canon = (v) => (Array.isArray(v) ? `[${v.map(canon).join(',')}]` : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canon(v[k])).join(',')}}` : JSON.stringify(v));
+const list = (x) => (Array.isArray(x) ? x : x?.results ?? []);
+
+// ---------- Flagsmith CLI wrappers ----------
+function cli(args, input) {
+  try {
+    return execFileSync(FS, args, { input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 50e6 });
+  } catch (e) {
+    const err = [e.stdout, e.stderr].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 400);
+    throw new Error(err || e.message);
+  }
+}
+function api(method, p, body) {
+  const args = ['api', 'api/v1/' + p.replace(/^\//, '')];
+  if (method !== 'GET') args.push('-X', method);
+  if (body !== undefined) args.push('--input', '-');
+  const raw = cli(args, body !== undefined ? JSON.stringify(body) : undefined).trim();
+  return raw ? JSON.parse(raw) : null;
+}
+const cliJson = (args) => JSON.parse(cli([...args, '--json']));
+const projArgs = (spec) => (spec?.project ? ['--project', String(spec.project)] : []);
+
+// ---------- state ----------
+const readJson = (f, d = null) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
+const writeJson = (f, o) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(o, null, 2)); };
+const planFile = () => path.join(STATE, 'plan.json');
+const stateFile = () => path.join(STATE, 'state.json');
+const receiptFile = () => path.join(STATE, 'receipt.json');
+const loadPlan = () => {
+  const p = readJson(planFile());
+  if (!p) fail('no plan', 'run: fx plan --spec .fx/spec.json');
+  return p;
+};
+const loadState = () => readJson(stateFile(), { experiments: {} });
+
+// ---------- source scanning ----------
+function walk(root, fn) {
+  for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+    if (e.isDirectory()) { if (!SKIP_DIR.has(e.name)) walk(path.join(root, e.name), fn); }
+    else if (SRC_EXT.test(e.name)) fn(path.join(root, e.name));
+  }
+}
+const sourceFiles = (root) => { const r = []; walk(root, (f) => r.push(f)); return r.sort(); };
+const codeHash = (root) => {
+  const h = crypto.createHash('sha256');
+  for (const f of sourceFiles(root)) { h.update(path.relative(root, f)); h.update(fs.readFileSync(f)); }
+  return h.digest('hex').slice(0, 16);
+};
+
+// ---------- statistics ----------
+function chiSquareP(chi, df) {
+  // upper-tail probability via regularised incomplete gamma
+  const a = df / 2, x = chi / 2;
+  if (x <= 0) return 1;
+  const gln = lgamma(a);
+  if (x < a + 1) {
+    let sum = 1 / a, del = sum, ap = a;
+    for (let i = 0; i < 200; i++) { ap++; del *= x / ap; sum += del; if (Math.abs(del) < Math.abs(sum) * 1e-12) break; }
+    return 1 - sum * Math.exp(-x + a * Math.log(x) - gln);
+  }
+  let b = x + 1 - a, c = 1e300, d = 1 / b, h = d;
+  for (let i = 1; i < 200; i++) {
+    const an = -i * (i - a); b += 2; d = an * d + b; if (Math.abs(d) < 1e-300) d = 1e-300;
+    c = b + an / c; if (Math.abs(c) < 1e-300) c = 1e-300; d = 1 / d; const del = d * c; h *= del;
+    if (Math.abs(del - 1) < 1e-12) break;
+  }
+  return Math.exp(-x + a * Math.log(x) - gln) * h;
+}
+function lgamma(z) {
+  const g = [76.18009172947146, -86.50532032941677, 24.01409824083091, -1.231739572450155, 0.1208650973866179e-2, -0.5395239384953e-5];
+  let y = z, x = z, tmp = x + 5.5; tmp -= (x + 0.5) * Math.log(tmp);
+  let ser = 1.000000000190015; for (const c of g) ser += c / ++y;
+  return -tmp + Math.log((2.5066282746310005 * ser) / x);
+}
+function sampleSize(baseline, minLift) {
+  const p1 = baseline, p2 = baseline * (1 + minLift), pb = (p1 + p2) / 2, za = 1.959964, zb = 0.841621;
+  const n = Math.pow(za * Math.sqrt(2 * pb * (1 - pb)) + zb * Math.sqrt(p1 * (1 - p1) + p2 * (1 - p2)), 2) / Math.pow(p2 - p1, 2);
+  return Math.ceil(n);
+}
+
+// ---------- plan ----------
+const AGG = ['occurrence', 'count', 'sum', 'mean'];
+const DIR = ['up', 'down', 'informational'];
+const EXPECT = ['increase', 'decrease', 'not_increase', 'not_decrease'];
+const ROLE = ['primary', 'value', 'guardrail'];
+
+function validateSpec(s) {
+  const errs = [], warns = [];
+  const need = (c, m) => { if (!c) errs.push(m); };
+  need(/^[a-z][a-z0-9_]*$/.test(s.flag || ''), 'flag must be snake_case');
+  need(typeof s.control === 'string', 'control (string) is required');
+  need(Array.isArray(s.variants) && s.variants.length > 0, 'at least one variant');
+  for (const v of s.variants || []) {
+    need(/^[a-z][a-z0-9_]*$/.test(v.key || ''), `variant key "${v.key}" must be lowercase snake_case`);
+    need(v.key !== 'control', '"control" is a reserved key');
+  }
+  need(s.hypothesis && s.hypothesis.length > 15, 'hypothesis: state change, metric, size, timeframe');
+  const k = (s.variants || []).length;
+  need(s.split_pct > 0 && s.split_pct * k <= 100, 'split_pct per variant must be >0 and split_pct*variants <= 100');
+  need(s.rollout_pct >= 1 && s.rollout_pct <= 100, 'rollout_pct must be 1..100');
+  need(s.envs?.rehearsal && s.envs?.production && s.envs.rehearsal !== s.envs.production, 'envs.rehearsal and envs.production (client-side keys) must differ');
+  need(s.exposure?.file && s.exposure?.line, 'exposure {file,line}: where the variant is SEEN');
+  const ms = s.metrics || [];
+  need(ms.filter((m) => m.role === 'primary').length === 1, 'exactly one metric with role "primary"');
+  for (const m of ms) {
+    need(m.event && m.name, 'metric needs name and event');
+    need(AGG.includes(m.aggregation), `metric ${m.event}: aggregation one of ${AGG}`);
+    need(DIR.includes(m.direction), `metric ${m.event}: direction one of ${DIR}`);
+    need(EXPECT.includes(m.expected_direction), `metric ${m.event}: expected_direction one of ${EXPECT}`);
+    need(ROLE.includes(m.role), `metric ${m.event}: role one of ${ROLE}`);
+    if (m.role === 'guardrail' && !m.expected_direction.startsWith('not_')) warns.push(`guardrail ${m.event} usually uses not_increase / not_decrease`);
+    if ((m.aggregation === 'mean' || m.aggregation === 'sum') && !m.value_field) warns.push(`metric ${m.event}: say which property carries the numeric value (value_field)`);
+  }
+  need(s.app?.start && s.app?.port, 'app {start, port} so rehearse can run the real app');
+  need(Array.isArray(s.drive?.session) && s.drive.session.length > 0 && s.drive.session[0].p === undefined, 'drive.session: first step is the exposure page and has no "p"');
+  if (new Set(ms.map((m) => m.event + '|' + m.aggregation)).size !== ms.length) errs.push('duplicate metric (same event and aggregation)');
+  if (new Set(ms.map((m) => m.name)).size !== ms.length) errs.push('metric names must be unique');
+  return { errs, warns };
+}
+
+function cmdPlan() {
+  const specPath = opt('spec', path.join(STATE, 'spec.json'));
+  const spec = readJson(specPath);
+  if (!spec) return fail(`cannot read ${specPath}`, 'write the measurement plan as JSON first (see references/metrics.md)');
+  const { errs, warns } = validateSpec(spec);
+  if (errs.length) return fail('plan invalid', errs.join('; '), { errors: errs });
+  const core = { ...spec }; delete core.notes;
+  const hash = sha(canon(core)).slice(0, 12);
+  let power = null;
+  if (spec.power?.baseline && spec.power?.min_lift) {
+    const perArm = sampleSize(spec.power.baseline, spec.power.min_lift);
+    const arms = spec.variants.length + 1;
+    const daily = spec.power.daily_visitors;
+    power = { per_arm: perArm, ...(daily ? { days: Math.ceil((perArm * arms) / (daily * (spec.rollout_pct / 100))) } : {}) };
+    spec.power = { ...spec.power, ...power };
+  } else warns.push('no power block (baseline, min_lift, daily_visitors): readout cannot enforce a pre-registered sample size');
+  writeJson(planFile(), { hash, spec, created_at: new Date().toISOString() });
+  return out({
+    ok: true, hash, flag: spec.flag, hypothesis: spec.hypothesis,
+    variants: spec.variants.map((v) => v.key), rollout_pct: spec.rollout_pct, split_pct_each: spec.split_pct,
+    exposure: `${spec.exposure.file}:${spec.exposure.line}`,
+    metrics: spec.metrics.map((m) => `${m.role}:${m.event}(${m.aggregation},${m.expected_direction})`),
+    ...(power ? { power } : {}), ...(warns.length ? { warnings: warns } : {}),
+    next: 'show this to the human; after approval: fx create --env rehearsal',
+  });
+}
+
+// ---------- flagsmith objects ----------
+const envPath = (key) => `environments/${key}/`;
+
+async function warehouseOk(key) {
+  const conns = list(api('GET', envPath(key) + 'warehouse-connections/'));
+  if (!conns.length) return { ok: false, detail: 'no warehouse connection' };
+  const c = conns[0];
+  return { ok: c.status === 'connected', id: c.id, detail: c.status };
+}
+
+function ensureFeature(spec) {
+  let feat;
+  try { feat = cliJson(['feature', 'get', spec.flag, ...projArgs(spec)]); } catch { feat = null; }
+  if (!feat) {
+    cli(['feature', 'create', spec.flag, '--value', spec.control, '--enabled', '--description', `Experiment: ${spec.hypothesis}`.slice(0, 200), '--yes', ...projArgs(spec)]);
+    feat = cliJson(['feature', 'get', spec.flag, ...projArgs(spec)]);
+  }
+  const have = new Map((feat.variants || []).map((v) => [v.key, v.id]));
+  for (const v of spec.variants) {
+    if (!have.has(v.key)) cli(['feature', 'variant', 'add', spec.flag, '--value', v.value ?? v.key, '--key', v.key, '--weight', '0', '--yes', ...projArgs(spec)]);
+  }
+  feat = cliJson(['feature', 'get', spec.flag, ...projArgs(spec)]);
+  const ids = Object.fromEntries((feat.variants || []).map((v) => [v.key, v.id]));
+  return { id: feat.id, variants: ids };
+}
+
+function ensureMetric(key, m) {
+  const found = list(api('GET', envPath(key) + 'experiment-metrics/')).find((x) => x.definition?.event === m.event && x.aggregation === m.aggregation && x.direction === m.direction);
+  if (found) return found.id;
+  return api('POST', envPath(key) + 'experiment-metrics/', { name: m.name, aggregation: m.aggregation, direction: m.direction, definition: { version: 1, event: m.event } }).id;
+}
+
+function rolloutBody(spec, feat, pct) {
+  return {
+    enabled: true, rollout_percentage: pct,
+    feature_state_value: { type: 'string', value: spec.control },
+    multivariate_feature_state_values: spec.variants.map((v) => ({ multivariate_feature_option: feat.variants[v.key], percentage_allocation: spec.split_pct })),
+  };
+}
+
+function createExperiment(key, spec, feat, nameSuffix = '') {
+  const metricIds = spec.metrics.map((m) => ({ metric: ensureMetric(key, m), expected_direction: m.expected_direction }));
+  const e = api('POST', envPath(key) + 'experiments/', {
+    feature: feat.id, name: (spec.name || spec.flag) + nameSuffix, hypothesis: spec.hypothesis,
+    metrics: metricIds, experiment_rollout: rolloutBody(spec, feat, 0),
+  });
+  return e.id;
+}
+
+const findOpenExperiment = (key, featId) =>
+  list(api('GET', envPath(key) + 'experiments/')).find((e) => (e.feature?.id ?? e.feature) === featId && ['created', 'running', 'paused'].includes(e.status));
+
+const startExperiment = (key, spec, feat, id, pct) => {
+  const e = api('GET', envPath(key) + `experiments/${id}/`);
+  if (e.status === 'created') api('POST', envPath(key) + `experiments/${id}/start/`);
+  api('PATCH', envPath(key) + `experiments/${id}/rollout/`, rolloutBody(spec, feat, pct));
+};
+
+// ---------- preflight ----------
+function cmdPreflight() {
+  let version;
+  try { version = cli(['--version']).trim(); } catch { return fail('flagsmith CLI not found', 'install: curl -fsSL https://get.flagsmith.com | sh'); }
+  if (!/v?2\./.test(version)) return fail(`CLI ${version} is not v2+`, 'upgrade the Flagsmith CLI');
+  let cfg = null;
+  try { cfg = cliJson(['config']); } catch (e) { return fail('not authenticated or no project bound', 'flagsmith login (or set FLAGSMITH_API_KEY), then flagsmith init --project <p> --environment <client key>: ' + e.message); }
+  const plan = readJson(planFile());
+  const envs = [];
+  for (const [name, key] of Object.entries(plan?.spec?.envs || {})) {
+    try { const w = list(api('GET', envPath(key) + 'warehouse-connections/'))[0]; envs.push({ name, key, warehouse: w ? w.status : 'none' }); }
+    catch (e) { envs.push({ name, key, warehouse: 'error', detail: e.message.slice(0, 120) }); }
+  }
+  return out({ ok: true, cli: version, project: cfg.project?.name ?? cfg.project ?? null, environment: cfg.environment?.name ?? cfg.environment ?? null, ...(envs.length ? { envs } : {}) });
+}
+
+// ---------- map ----------
+function cmdMap() {
+  const root = opt('root', '.');
+  const hints = (opt('hint', '') || '').split(',').filter(Boolean).map((h) => h.toLowerCase());
+  const files = sourceFiles(root);
+  const rel = (f) => path.relative(root, f);
+  const analytics = [], identity = [], routes = [], render = [];
+  let sdk = null, persists = false, events_capable = null;
+  const pkg = readJson(path.join(root, 'package.json'));
+  for (const [dep, ver] of Object.entries({ ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) })) {
+    if (/flagsmith/.test(dep)) sdk = { name: dep, version: ver };
+  }
+  if (!sdk && fs.existsSync(path.join(root, 'requirements.txt')) && /flagsmith/i.test(fs.readFileSync(path.join(root, 'requirements.txt'), 'utf8'))) sdk = { name: 'flagsmith (python)' };
+  const minVer = { '@flagsmith/flagsmith': '12.4.0', '@flagsmith/nodejs': '9.1.0' };
+  if (sdk && minVer[sdk.name]) events_capable = { min: minVer[sdk.name], have: sdk.version };
+  const reTrack = /\b(?:[A-Za-z_$][\w$]*\.)?(track|capture|trackEvent|logEvent|track_event)\s*\(\s*(['"`])([^'"`]+)\2\s*(?:,\s*([^)]*))?\)/;
+  const reId = /\b(uid|userId|user_id|visitorId|visitor_id|anonId|anon_id|sessionId|session_id|customerId|distinctId)\b\s*=\s*([^;]+)/;
+  const reUnstable = /(\|\||\?\?|\bor\b).*(uuid|random|nanoid|Date\.now|uuid4)/i;
+  const rePersist = /(Set-Cookie|res\.cookie|setCookie|localStorage\.setItem|document\.cookie\s*=|session\[|sessionStorage\.setItem)/i;
+  const reRoute = /(?:pathname|req\.url|\bpath)\s*===?\s*['"]([^'"]+)['"]|\b(?:app|router)\.(get|post|put|delete|patch)\(\s*['"]([^'"]+)['"]/;
+  for (const f of files) {
+    const lines = fs.readFileSync(f, 'utf8').split('\n');
+    const lower = (f + '\n' + lines.join('\n')).toLowerCase();
+    if (hints.length) { const score = hints.reduce((n, h) => n + (lower.split(h).length - 1), 0); if (score) render.push({ file: rel(f), score }); }
+    lines.forEach((ln, i) => {
+      const t = ln.match(reTrack);
+      if (t) analytics.push({ event: t[3], at: `${rel(f)}:${i + 1}`, value_key: (t[4] || '').match(/\b(amount|value|price|total|revenue|qty|quantity)\b/i)?.[1] || null, via_flagsmith: /flagsmith/i.test(ln) });
+      const id = ln.match(reId);
+      if (id && !/^\s*(\/\/|#)/.test(ln)) identity.push({ at: `${rel(f)}:${i + 1}`, expr: ln.trim().slice(0, 110), unstable: reUnstable.test(id[2]) });
+      const r = ln.match(reRoute);
+      if (r) routes.push(`${r[2] ? r[2].toUpperCase() + ' ' : ''}${r[1] || r[3]}@${rel(f)}:${i + 1}`);
+      if (rePersist.test(ln)) persists = true;
+    });
+  }
+  const unstable = identity.filter((x) => x.unstable);
+  return out({
+    ok: true, files: files.length, sdk, ...(events_capable ? { events_capable } : {}),
+    analytics: analytics.slice(0, 30), identity: identity.slice(0, 8),
+    identity_risk: unstable.length && !persists ? { at: unstable[0].at, why: 'identity is generated per request and never persisted (no cookie/storage write found): exposures and conversions will not join' } : null,
+    routes: routes.slice(0, 20), render_candidates: render.sort((a, b) => b.score - a.score).slice(0, 6),
+  });
+}
+
+// ---------- lint ----------
+function runLint(spec) {
+  const root = spec.code_root || '.';
+  const checks = [];
+  const add = (id, ok, detail) => checks.push({ id, ok, ...(detail ? { detail } : {}) });
+  const files = sourceFiles(root);
+  const all = files.map((f) => ({ f, text: fs.readFileSync(f, 'utf8') }));
+  const joined = all.map((x) => x.text).join('\n');
+  add('events_enabled', /enableEvents|enable_events|withEvents|WithEvents/.test(joined), 'init the SDK with events enabled');
+  const expFile = all.find((x) => path.resolve(x.f) === path.resolve(root, spec.exposure.file)) || all.find((x) => x.f.endsWith(spec.exposure.file));
+  if (!expFile) add('exposure_at_render', false, `exposure file ${spec.exposure.file} not found`);
+  else {
+    const lines = expFile.text.split('\n');
+    const lo = Math.max(0, spec.exposure.line - 16), hi = Math.min(lines.length, spec.exposure.line + 15);
+    const near = lines.slice(lo, hi).join('\n');
+    add('exposure_at_render', /getExperimentFlag|useExperiment|get_experiment_flag|trackExposureEvent|GetExperimentFlag/.test(near), `no experiment-flag call within 15 lines of ${spec.exposure.file}:${spec.exposure.line} (plain getFlags does not record an exposure)`);
+  }
+  add('branch_on_variant', /\.variant\b|\bvariant\s*[=!]==?/.test(joined) || /\.variant\b/.test(expFile?.text || ''), 'branch on flag.variant (the key), not on the flag value');
+  const bad = [];
+  for (const m of spec.metrics) {
+    const exact = new RegExp(`['"\`]${m.event.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"\`]`);
+    if (exact.test(joined)) continue;
+    const near = new RegExp(`['"\`]${m.event.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"\`]`, 'i').test(joined);
+    bad.push(near ? `${m.event} (found with different case)` : `${m.event} (not found in code)`);
+  }
+  add('metric_events_match', bad.length === 0, bad.join('; '));
+  const usesTrack = /trackEvent|track_event|TrackEvent/.test(joined);
+  add('conversion_tracked', usesTrack, 'no flagsmith trackEvent call found');
+  const server = /@flagsmith\/nodejs|flagsmith-nodejs|from flagsmith import|flagsmith\.Flagsmith/.test(joined) || /require\(['"]@flagsmith\/nodejs/.test(joined);
+  if (server) add('flush_on_exit', /\.close\(|flushEvents|flush_events|max_buffer_items/.test(joined), 'server/script SDKs buffer events: flush or close before exit');
+  add('fails_open', /try\s*\{|catch\s*\(|\.catch\(|except\b|defaultFlagHandler|default_flag_handler/.test(expFile?.text || joined), 'wrap the flag read so the app serves control if Flagsmith is down');
+  return checks;
+}
+function cmdLint() {
+  const { spec } = loadPlan();
+  const checks = runLint(spec);
+  const bad = checks.filter((c) => !c.ok);
+  return out({ ok: bad.length === 0, checks: checks.map((c) => (c.ok ? `✓ ${c.id}` : `✗ ${c.id}: ${c.detail}`)) });
+}
+
+// ---------- create ----------
+async function cmdCreate() {
+  const { spec, hash } = loadPlan();
+  const which = opt('env', 'rehearsal');
+  const key = spec.envs[which];
+  if (!key) return fail(`unknown env ${which}`, 'use rehearsal or production');
+  if (which === 'production') {
+    const r = readJson(receiptFile());
+    if (!r || r.plan_hash !== hash) return fail(`no passing rehearsal receipt for plan ${hash}`, 'run fx rehearse first; production objects are created by fx launch');
+  }
+  const w = await warehouseOk(key);
+  if (!w.ok) return fail(`warehouse for ${which} is ${w.detail}`, 'Environment Settings > Warehouse > Enable, then send one SDK event (first event can take hours on Cloud)');
+  const feat = ensureFeature(spec);
+  const open = findOpenExperiment(key, feat.id);
+  if (open) return out({ ok: true, reused: true, env: which, flag: spec.flag, experiment_id: open.id, status: open.status });
+  const id = createExperiment(key, spec, feat);
+  const st = loadState(); st.experiments[which] = { id, feature: feat }; writeJson(stateFile(), st);
+  return out({ ok: true, env: which, flag: spec.flag, feature_id: feat.id, variants: feat.variants, experiment_id: id, status: 'created', rollout_pct: 0 });
+}
+
+// ---------- rehearse ----------
+function rng(seed) { let a = parseInt(sha(seed).slice(0, 8), 16); return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+
+async function drive(spec, base, runId) {
+  const N = spec.drive.identities ?? 200;
+  const rand = rng(runId);
+  let requests = 0, errors = 0;
+  const one = async () => {
+    const jar = {};
+    const visit = async (steps) => {
+      for (const s of steps) {
+        if (s.p !== undefined && rand() > s.p) continue;
+        const headers = { cookie: Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; '), ...(s.body ? { 'content-type': 'application/json' } : {}) };
+        try {
+          const res = await fetch(base + s.path, { method: s.method || 'GET', headers, body: s.body ? JSON.stringify(s.body) : undefined, redirect: 'manual' });
+          requests++; if (res.status >= 500) errors++;
+          for (const c of res.headers.getSetCookie?.() || []) { const [kv] = c.split(';'); const i = kv.indexOf('='); jar[kv.slice(0, i)] = kv.slice(i + 1); }
+          await res.arrayBuffer();
+        } catch { errors++; }
+      }
+    };
+    await visit(spec.drive.session);
+    await visit(spec.drive.session.slice(0, 1)); // a revisit: identity must be stable
+  };
+  for (let i = 0; i < N; i += 10) await Promise.all(Array.from({ length: Math.min(10, N - i) }, one));
+  return { N, requests, errors };
+}
+
+async function stopApp(child) {
+  if (child.exitCode !== null) return;
+  try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already gone */ }
+  for (let i = 0; i < 50 && child.exitCode === null; i++) await sleep(300);
+  if (child.exitCode === null) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }
+}
+
+async function waitForApp(base, child, ms = 25000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    if (child.exitCode !== null) return false;
+    try { await fetch(base + '/', { redirect: 'manual' }); return true; } catch { await sleep(300); }
+  }
+  return false;
+}
+
+async function refreshAndRead(key, expId, what) {
+  const asOf = () => api('GET', envPath(key) + `experiments/${expId}/${what}/`)?.[what]?.as_of ?? null;
+  const before = asOf();
+  try { api('POST', envPath(key) + `experiments/${expId}/${what}/refresh/`); } catch (e) { return { error: e.message.slice(0, 200) }; }
+  for (let i = 0; i < 40; i++) { await sleep(2000); const a = asOf(); if (a && a !== before) break; }
+  return api('GET', envPath(key) + `experiments/${expId}/${what}/`)?.[what] ?? null;
+}
+
+
+// result rows aligned with spec.metrics (matched through the experiment's metric ids, never by position)
+function metricRows(key, expId, spec, res) {
+  const byName = Object.fromEntries(list(api('GET', envPath(key) + `experiments/${expId}/`)?.metrics || []).map((m) => [m.metric_name, m.metric]));
+  const rows = res?.payload?.metrics || [];
+  return spec.metrics.map((m) => ({ m, row: rows.find((r) => String(r.metric_id) === String(byName[m.name])) || null }));
+}
+
+async function cmdRehearse() {
+  const { spec, hash } = loadPlan();
+  const key = spec.envs.rehearsal;
+  const lint = runLint(spec).filter((c) => !c.ok);
+  if (lint.length) return fail('lint failed, fix the instrumentation before rehearsing', lint.map((c) => `${c.id}: ${c.detail}`).join('; '));
+  const w = await warehouseOk(key);
+  if (!w.ok) return fail(`rehearsal warehouse is ${w.detail}`, 'enable it and send a first event');
+  const feat = ensureFeature(spec);
+  const runId = `${hash}-${Date.now().toString(36)}`;
+  let expId = null, child = null;
+  const checks = {};
+  try {
+    // a fresh experiment per rehearsal: a completed experiment cannot be restarted
+    let open = findOpenExperiment(key, feat.id);
+    if (open && /\[rehearsal /.test(open.name || '')) {
+      // a previous rehearsal was interrupted (e.g. its shell timed out): its own experiment is safe to close
+      api('POST', envPath(key) + `experiments/${open.id}/complete/`, { rollout_decision: 'control' });
+      open = findOpenExperiment(key, feat.id);
+    }
+    if (open) return fail(`an experiment on ${spec.flag} is already open in the rehearsal env (id ${open.id}, "${open.name}")`, 'it is not a rehearsal experiment: complete it deliberately in the dashboard or with fx finish --env rehearsal');
+    const busy = await fetch(`http://127.0.0.1:${spec.app.port}/`).then(() => true, () => false);
+    if (busy) return fail(`port ${spec.app.port} is already serving something`, 'stop the old app (a previous rehearsal may have been interrupted) or change app.port');
+    expId = createExperiment(key, spec, feat, ` [rehearsal ${runId.slice(-5)}]`);
+    startExperiment(key, spec, feat, expId, 100);
+
+    const base = `http://127.0.0.1:${spec.app.port}`;
+    const apiBase = process.env.FLAGSMITH_API_URL ? process.env.FLAGSMITH_API_URL.replace(/\/+$/, '') : '';
+    const sub = { $ENV_KEY: key, $API_URL: apiBase ? apiBase + '/api/v1/' : '', $EVENTS_URL: apiBase ? apiBase + '/api/' : '' };
+    const env = { ...process.env, PORT: String(spec.app.port) };
+    for (const [k, v] of Object.entries(spec.app.env || {})) env[k] = Object.entries(sub).reduce((s, [a, b]) => s.replaceAll(a, b), String(v));
+    child = spawn(spec.app.start, { shell: true, cwd: spec.app.cwd || '.', env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    let log = ''; child.stdout.on('data', (d) => (log += d)); child.stderr.on('data', (d) => (log += d));
+    if (!(await waitForApp(base, child))) return fail('app did not start', log.slice(-300));
+
+    const before = list(api('GET', envPath(key) + 'warehouse-connections/'))[0]?.total_events_received ?? 0;
+    const drove = await drive(spec, base, runId);
+    checks.app_errors = { ok: drove.errors === 0, detail: `${drove.errors} failed of ${drove.requests} requests` };
+    await stopApp(child); child = null; // a clean stop makes the SDK flush its buffered events
+
+    // 1. every event name Flagsmith actually received
+    const need = ['$flag_exposure', ...spec.drive.session.filter((s) => (s.p ?? 1) >= 0.3).flatMap((s) => s.expects || [])];
+    let names = [], last = -1, stable = 0;
+    for (let i = 0; i < (spec.rehearsal_timeout_s ?? 120) / 3; i++) {
+      const conn = list(api('GET', envPath(key) + 'warehouse-connections/'))[0];
+      const total = conn?.total_events_received ?? 0;
+      stable = total === last ? stable + 1 : 0; last = total;
+      names = api('GET', envPath(key) + `warehouse-connections/${w.id}/events/`)?.events || [];
+      // this run's events have landed once the counter grew and stopped moving (and the names are present)
+      if (total > before && stable >= 2 && need.every((n) => names.includes(n))) break;
+      await sleep(3000);
+    }
+    const missing = need.filter((n) => !names.includes(n));
+    checks.events_received = { ok: missing.length === 0, detail: missing.length ? missing.map((m) => { const near = names.find((n) => n.toLowerCase() === m.toLowerCase()); return near ? `${m} (Flagsmith received "${near}": case mismatch)` : `${m} never arrived`; }).join('; ') : need.join(', ') };
+
+    // 2. exposures: both arms, expected split, identities not duplicated
+    const exp = await refreshAndRead(key, expId, 'exposures');
+    const per = {}; let excluded = 0;
+    for (const p of exp?.payload?.timeseries?.points || []) for (const [k, n] of Object.entries(p.new_identities || {})) per[k] = (per[k] || 0) + n;
+    excluded = exp?.payload?.excluded_identities ?? 0;
+    const arms = ['control', ...spec.variants.map((v) => v.key)];
+    const total = Object.values(per).reduce((a, b) => a + b, 0);
+    const share = Object.fromEntries(arms.map((a) => [a, a === 'control' ? 1 - (spec.variants.length * spec.split_pct) / 100 : spec.split_pct / 100]));
+    const chi = arms.reduce((s, a) => s + Math.pow((per[a] || 0) - total * share[a], 2) / Math.max(total * share[a], 1e-9), 0);
+    const p = total ? chiSquareP(chi, arms.length - 1) : 0;
+    checks.both_arms_exposed = { ok: arms.every((a) => (per[a] || 0) > 0) && p > 0.001, detail: `${arms.map((a) => `${a} ${per[a] || 0}`).join(' / ')} (split p=${p.toFixed(3)})` };
+    checks.identity_stable = { ok: total >= drove.N * 0.9 && total <= drove.N * 1.05 && excluded === 0, detail: `${total} exposed identities for ${drove.N} visitors, ${excluded} seen in two variants${total > drove.N * 1.05 ? ': the app creates a new identity per request' : ''}` };
+
+    // 3. conversions join to exposures
+    const res = await refreshAndRead(key, expId, 'results');
+    const driven = new Set(spec.drive.session.filter((s) => (s.p ?? 1) >= 0.3).flatMap((s) => s.expects || []));
+    const joined = metricRows(key, expId, spec, res).filter(({ m }) => driven.has(m.event)).map(({ m, row }) => ({ event: `${m.event}/${m.aggregation}`, sum: row ? Object.values(row.variants || {}).reduce((a, v) => a + (v.sum || 0), 0) : 0 }));
+    checks.conversions_join_exposures = { ok: joined.length > 0 && joined.every((j) => j.sum > 0), detail: joined.map((j) => `${j.event}: ${j.sum}`).join(', ') || 'no driven metrics (set drive.session[].expects)' };
+  } catch (e) {
+    checks.error = { ok: false, detail: e.message.slice(0, 300) };
+  } finally {
+    if (child) await stopApp(child);
+    if (expId) { try { api('POST', envPath(key) + `experiments/${expId}/complete/`, { rollout_decision: 'control' }); } catch { /* best effort */ } }
+  }
+  const passed = Object.values(checks).every((c) => c.ok);
+  const summary = Object.fromEntries(Object.entries(checks).map(([k, c]) => [k, `${c.ok ? '✓' : '✗'} ${c.detail}`]));
+  if (passed) writeJson(receiptFile(), { plan_hash: hash, code_hash: codeHash(spec.code_root || '.'), env: 'rehearsal', experiment_id: expId, checks: summary, at: new Date().toISOString() });
+  else try { fs.rmSync(receiptFile()); } catch { /* none */ }
+  return out({ ok: passed, plan: hash, experiment_id: expId, checks: summary, receipt: passed, ...(passed ? {} : { hint: 'fix the failing check, then run fx rehearse again (it uses a fresh experiment)' }) });
+}
+
+// ---------- launch ----------
+async function cmdLaunch() {
+  const { spec, hash } = loadPlan();
+  const approve = opt('approve');
+  if (approve !== hash) return fail(`approval must quote the plan hash ${hash}`, 'show the plan to the human, then pass --approve <hash> only after they say yes');
+  const r = readJson(receiptFile());
+  if (!r || r.plan_hash !== hash) return fail(`no passing rehearsal receipt for plan ${hash}`, 'run fx rehearse; production launch is refused until it passes');
+  if (r.code_hash !== codeHash(spec.code_root || '.')) return fail('the code changed after the rehearsal', 'run fx lint and fx rehearse again so what launches is what was rehearsed');
+  const lint = runLint(spec).filter((c) => !c.ok);
+  if (lint.length) return fail('lint failed', lint.map((c) => c.id).join(', '));
+  const key = spec.envs.production;
+  const w = await warehouseOk(key);
+  if (!w.ok) return fail(`production warehouse is ${w.detail}`, 'enable it in Environment Settings > Warehouse');
+  const feat = ensureFeature(spec);
+  let open = findOpenExperiment(key, feat.id);
+  const id = open?.id ?? createExperiment(key, spec, feat);
+  startExperiment(key, spec, feat, id, spec.rollout_pct);
+  const e = api('GET', envPath(key) + `experiments/${id}/`);
+  const st = loadState(); st.experiments.production = { id, feature: feat }; writeJson(stateFile(), st);
+  return out({ ok: e.status === 'running', env: 'production', experiment_id: id, status: e.status, rollout_pct: spec.rollout_pct, rehearsal: r.experiment_id, rollback: `node fx.mjs finish --env production --decision control --approve ${hash}`, next: 'wait for the pre-registered sample size, then fx readout' });
+}
+
+// ---------- readout / finish ----------
+function verdictFor(spec, res, aligned) {
+  const rows = res?.payload?.metrics;
+  if (!rows?.length) return { verdict: 'no_results', reason: 'nothing computed yet: run again after the first refresh' };
+  const srm = res.payload.srm_p_value;
+  if (srm !== null && srm !== undefined && srm < 0.001) return { verdict: 'srm', reason: `sample ratio mismatch (p=${srm}): do not trust these numbers; look for one-arm crashes, redirects or dropped events` };
+  const out_ = aligned.filter((a) => a.row); let minN = Infinity;
+  for (const { row } of out_) for (const v of Object.values(row.variants || {})) minN = Math.min(minN, v.n ?? Infinity);
+  if (minN < 50) return { verdict: 'collecting', reason: `fewer than 50 identities in an arm (min ${minN})` };
+  const need = spec.power?.per_arm;
+  if (need && minN < need) return { verdict: 'too_early', reason: `pre-registered sample is ${need} per arm; smallest arm has ${minN}. Reading the result now would be peeking` };
+  let best = null, breach = null;
+  for (const { m, row } of out_) {
+    for (const [k, inf] of Object.entries(row.inference || {})) {
+      const down = m.direction === 'down';
+      if (m.role === 'guardrail') {
+        const worse = down ? inf.ci_low > 0 : inf.ci_high < 0;
+        if (worse) breach = { metric: m.event, variant: k, lift: inf.lift, ci: [inf.ci_low, inf.ci_high] };
+      } else if (m.role === 'primary') {
+        const good = inf.chance_to_win >= 0.95 && (down ? inf.ci_high < 0 : inf.ci_low > 0);
+        if (good && (!best || inf.chance_to_win > best.chance_to_win)) best = { variant: k, chance_to_win: inf.chance_to_win, lift: inf.lift, ci: [inf.ci_low, inf.ci_high] };
+      }
+    }
+  }
+  if (breach) return { verdict: 'guardrail_breach', reason: `${breach.metric} got worse for ${breach.variant}`, guardrail: breach };
+  if (best) return { verdict: 'winner', winner: best.variant, reason: `${(best.chance_to_win * 100).toFixed(1)}% chance to beat control, lift ${(best.lift * 100).toFixed(1)}%, 95% interval ${(best.ci[0] * 100).toFixed(1)}%..${(best.ci[1] * 100).toFixed(1)}%` };
+  return { verdict: 'inconclusive', reason: 'the interval still crosses zero or the chance to win is below 95%: say so plainly; more traffic is the only fix' };
+}
+
+async function cmdReadout() {
+  const { spec } = loadPlan();
+  const which = opt('env', 'production');
+  const key = spec.envs[which];
+  const st = loadState().experiments[which];
+  if (!st) return fail(`no experiment recorded for ${which}`, 'run fx launch first');
+  if (opt('refresh') !== undefined || process.argv.includes('--refresh')) {
+    try { api('POST', envPath(key) + `experiments/${st.id}/results/refresh/`); await sleep(15000); } catch (e) { /* 5 min limit: read what is there */ }
+  }
+  const res = api('GET', envPath(key) + `experiments/${st.id}/results/`)?.results ?? null;
+  const aligned = metricRows(key, st.id, spec, res);
+  const v = verdictFor(spec, res, aligned);
+  const rows = aligned.filter((a) => a.row).map(({ m, row: r }) => ({ metric: `${m.role}:${m.event}/${m.aggregation}`, variants: Object.fromEntries(Object.entries(r.variants || {}).map(([k, x]) => [k, { n: x.n, sum: x.sum }])), inference: r.inference }));
+  return out({ ok: true, env: which, experiment_id: st.id, as_of: res?.as_of ?? null, ...v, ...(rows.length ? { metrics: rows } : {}) });
+}
+
+async function cmdFinish() {
+  const { spec, hash } = loadPlan();
+  if (opt('approve') !== hash) return fail(`approval must quote the plan hash ${hash}`, 'ask the human first');
+  const which = opt('env', 'production');
+  const key = spec.envs[which];
+  const decision = opt('decision');
+  if (!decision) return fail('--decision <variant key|control|disable> required');
+  const st = loadState().experiments[which] || { id: findOpenExperiment(key, ensureFeature(spec).id)?.id };
+  if (!st.id) return fail(`no open experiment in ${which}`);
+  const feat = ensureFeature(spec);
+  let body;
+  if (decision === 'control' || decision === 'disable') body = { rollout_decision: decision };
+  else {
+    if (!feat.variants[decision]) return fail(`unknown variant ${decision}`, Object.keys(feat.variants).join(', '));
+    const res = api('GET', envPath(key) + `experiments/${st.id}/results/`)?.results ?? null;
+    const v = verdictFor(spec, res, metricRows(key, st.id, spec, res));
+    if (v.verdict !== 'winner' || v.winner !== decision) {
+      const ov = opt('override');
+      if (!ov) return fail(`readout says "${v.verdict}": ${v.reason}`, 'only a winner can be shipped; a human may pass --override "<their exact words>"');
+    }
+    body = { rollout_decision: 'variant', rollout_variant: feat.variants[decision] };
+  }
+  const prev = api('GET', envPath(key) + `experiments/${st.id}/`);
+  api('POST', envPath(key) + `experiments/${st.id}/complete/`, body);
+  const e = api('GET', envPath(key) + `experiments/${st.id}/`);
+  writeJson(path.join(STATE, `finish-${which}-${st.id}.json`), { decision, override: opt('override') || null, before: prev.status, at: new Date().toISOString() });
+  return out({ ok: e.status === 'completed', env: which, experiment_id: st.id, status: e.status, serving: decision, rollback: decision === 'control' ? null : `node fx.mjs finish --env ${which} --decision control (new experiment needed: a completed experiment cannot restart; or flip the flag in the dashboard)` });
+}
+
+// ---------- dispatch ----------
+const table = { preflight: cmdPreflight, map: cmdMap, plan: cmdPlan, create: cmdCreate, lint: cmdLint, rehearse: cmdRehearse, launch: cmdLaunch, readout: cmdReadout, finish: cmdFinish };
+export { verdictFor, chiSquareP, sampleSize, canon, validateSpec, runLint };
+import { pathToFileURL } from 'node:url';
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  if (!table[cmd]) fail(`usage: fx <${Object.keys(table).join('|')}>`);
+  try { await table[cmd](); } catch (e) { fail(e.message.slice(0, 400), 'run the command by hand with the same arguments to see the full error'); }
+}

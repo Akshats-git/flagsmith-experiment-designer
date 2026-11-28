@@ -1,0 +1,9 @@
+.local/
+bench/runs/
+bench/contaminated/
+node_modules/
+.fx/*
+!.fx/spec.json
+flagsmith.json
+analytics.log
+*.env

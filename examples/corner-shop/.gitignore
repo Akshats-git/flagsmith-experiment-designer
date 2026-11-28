@@ -1,0 +1,4 @@
+node_modules
+analytics.log
+.fx/
+flagsmith.json
