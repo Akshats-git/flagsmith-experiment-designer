@@ -75,11 +75,78 @@ test('verdict: collecting, too_early (pre-registered), srm, guardrail breach', (
   assert.equal(verdictFor(s, { payload: { metrics: [] } }, []).verdict, 'no_results');
 });
 
+test('verdict requires guardrail evidence for the proposed winner', () => {
+  const spec = goodSpec();
+  spec.power = { per_arm: 4862 };
+  const result = rows({ lift: 0.2, ci_low: 0.05, ci_high: 0.35, chance_to_win: 0.97 });
+  const metrics = aligned(spec, result);
+  const guardrail = metrics[1].row;
+  const verdict = () => verdictFor(spec, result, metrics).verdict;
+  metrics[1].row = null;
+  assert.equal(verdict(), 'incomplete_results');
+  metrics[1].row = guardrail;
+  guardrail.inference.show_bar = null;
+  assert.equal(verdict(), 'incomplete_results');
+  guardrail.variants.control.sum = 0;
+  assert.equal(verdict(), 'incomplete_results', 'the treatment has a payment failure');
+  guardrail.variants.show_bar.sum = 0;
+  assert.equal(verdict(), 'winner', 'both arms explicitly recorded zero failures');
+  delete guardrail.variants.show_bar;
+  assert.equal(verdict(), 'incomplete_results');
+});
+
 function tmpRepo(files) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'fx-'));
   for (const [f, t] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.writeFileSync(path.join(d, f), t); }
   return d;
 }
+
+test('readout matches a renamed guardrail by ID and finish refuses a missing result', (t) => {
+  const spec = goodSpec();
+  const result = rows({ lift: 0.2, ci_low: 0.05, ci_high: 0.35, chance_to_win: 0.97 });
+  result.payload.metrics[1].inference.show_bar = { lift: 0.4, ci_low: 0.1, ci_high: 0.7, chance_to_win: 0.01 };
+  const definitions = Object.fromEntries([1, 3].map((id) => {
+    const { event, aggregation, direction } = spec.metrics[id - 1];
+    return [id, { definition: { event }, aggregation, direction }];
+  }));
+  const root = tmpRepo({
+    '.fx/plan.json': JSON.stringify({ spec, hash: 'approved' }),
+    '.fx/state.json': JSON.stringify({ experiments: { production: { id: 7 } } }),
+    'result.json': JSON.stringify(result),
+    'flagsmith': `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const endpoint = args[1];
+let response;
+if (args[0] === 'feature' && args[1] === 'get') response = { id: 1, variants: [{ id: 2, key: 'show_bar' }] };
+else if (endpoint.endsWith('/results/')) response = { results: JSON.parse(fs.readFileSync('result.json')) };
+else if (endpoint.endsWith('/experiments/7/')) response = { metrics: [{ metric: 1, metric_name: 'Orders' }, { metric: 3, metric_name: 'Existing failure metric' }] };
+else if (endpoint.includes('/experiment-metrics/')) response = ${JSON.stringify(definitions)}[endpoint.split('/').at(-2)];
+else if (endpoint.endsWith('/complete/')) {
+  fs.writeFileSync('complete-called', '');
+  response = {};
+}
+else throw new Error(args.join(' '));
+console.log(JSON.stringify(response));
+`,
+  });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bin = path.join(root, 'flagsmith');
+  fs.chmodSync(bin, 0o755);
+  const run = (...args) => execFileSync(process.execPath, [FX, ...args], {
+    cwd: root, env: { ...process.env, FLAGSMITH_BIN: bin, FX_STATE_DIR: '.fx' }, encoding: 'utf8',
+  });
+  assert.equal(JSON.parse(run('readout')).verdict, 'guardrail_breach');
+  result.payload.metrics.pop();
+  fs.writeFileSync(path.join(root, 'result.json'), JSON.stringify(result));
+  assert.equal(JSON.parse(run('readout')).verdict, 'incomplete_results');
+  assert.throws(() => run('finish', '--decision', 'show_bar', '--approve', 'approved'), (error) => {
+    assert.equal(error.status, 1);
+    assert.match(JSON.parse(error.stdout).error, /incomplete_results/);
+    return true;
+  });
+  assert.equal(fs.existsSync(path.join(root, 'complete-called')), false);
+});
 
 test('map flags a per-request identity that is never persisted, and not a persisted one', () => {
   const bad = tmpRepo({ 'a.js': "const uid = req.cookies.uid || uuid();\ntrack('order_placed', {uid, amount: 5});" });

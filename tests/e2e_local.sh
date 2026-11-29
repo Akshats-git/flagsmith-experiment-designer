@@ -38,6 +38,8 @@ expect "lint passes on the instrumented app" "d['ok']" "$(node "$FX" lint)"
 expect "launch refused before any rehearsal" "not d['ok'] and 'receipt' in d['error']" "$(node "$FX" launch --approve "$H")"
 expect "launch refused with a wrong approval hash" "not d['ok'] and 'plan hash' in d['error']" "$(node "$FX" launch --approve deadbeef0000)"
 expect "status before rehearsal points to rehearse" "d['stage']=='rehearse'" "$(node "$FX" status)"
+printf '%s\n' '{"name":"Existing payment failure metric","aggregation":"occurrence","direction":"down","definition":{"version":1,"event":"payment_failed"}}' |
+  flagsmith api "api/v1/environments/$DEV/experiment-metrics/" -X POST --input - >/dev/null || exit 1
 REH=$(node "$FX" rehearse); expect "rehearsal passes on the good app (both arms, identities, no bystanders exposed, every metric joined incl. the guardrail)" "d['ok'] and d['receipt'] and len(d['checks'])==6 and 'guardrail:payment_failed' in d['checks']['conversions_join_exposures']" "$REH"
 echo "$REH" | python3 -c "import sys,json;[print('      ',k,v) for k,v in json.load(sys.stdin)['checks'].items()]"
 echo "// edited after rehearsal" >> server.js

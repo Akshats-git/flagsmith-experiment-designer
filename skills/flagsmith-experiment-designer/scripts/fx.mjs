@@ -215,8 +215,11 @@ function ensureFeature(spec) {
   return { id: feat.id, variants: ids };
 }
 
+const metricMatches = (metric, plan) => metric.definition?.event === plan.event
+  && metric.aggregation === plan.aggregation && metric.direction === plan.direction;
+
 function ensureMetric(key, m) {
-  const found = list(api('GET', envPath(key) + 'experiment-metrics/')).find((x) => x.definition?.event === m.event && x.aggregation === m.aggregation && x.direction === m.direction);
+  const found = list(api('GET', envPath(key) + 'experiment-metrics/')).find((x) => metricMatches(x, m));
   if (found) return found.id;
   return api('POST', envPath(key) + 'experiment-metrics/', { name: m.name, aggregation: m.aggregation, direction: m.direction, definition: { version: 1, event: m.event } }).id;
 }
@@ -453,9 +456,16 @@ async function refreshAndRead(key, expId, what) {
 
 // result rows aligned with spec.metrics (matched through the experiment's metric ids, never by position)
 function metricRows(key, expId, spec, res) {
-  const byName = Object.fromEntries(list(api('GET', envPath(key) + `experiments/${expId}/`)?.metrics || []).map((m) => [m.metric_name, m.metric]));
   const rows = res?.payload?.metrics || [];
-  return spec.metrics.map((m) => ({ m, row: rows.find((r) => String(r.metric_id) === String(byName[m.name])) || null }));
+  const attached = rows.length ? list(api('GET', envPath(key) + `experiments/${expId}/`)?.metrics) : [];
+  const definitions = attached.map(({ metric }) => ({
+    id: metric, definition: api('GET', envPath(key) + `experiment-metrics/${metric}/`),
+  }));
+  return spec.metrics.map((m) => {
+    const matches = definitions.filter(({ definition }) => definition && metricMatches(definition, m));
+    const id = matches.length === 1 ? matches[0].id : null;
+    return { m, row: id === null ? null : rows.find((r) => String(r.metric_id) === String(id)) ?? null };
+  });
 }
 
 async function cmdRehearse() {
@@ -628,6 +638,17 @@ async function cmdLaunch() {
 }
 
 // ---------- readout / finish ----------
+function hasGuardrailEvidence(metric, row, variant, minN) {
+  const control = row?.variants?.control;
+  const treatment = row?.variants?.[variant];
+  if (![control, treatment].every((arm) => Number.isFinite(arm?.n) && arm.n >= minN)) return false;
+  const comparison = row.inference?.[variant];
+  if (Number.isFinite(comparison?.ci_low) && Number.isFinite(comparison?.ci_high)) return true;
+  // Flagsmith cannot compute relative lift when both arms had zero occurrences.
+  return ['occurrence', 'count'].includes(metric.aggregation)
+    && control.sum === 0 && treatment.sum === 0;
+}
+
 function verdictFor(spec, res, aligned) {
   const rows = res?.payload?.metrics;
   if (!rows?.length) return { verdict: 'no_results', reason: 'nothing computed yet: run again after the first refresh' };
@@ -639,20 +660,33 @@ function verdictFor(spec, res, aligned) {
   const need = spec.power?.per_arm;
   if (need && minN < need) return { verdict: 'too_early', reason: `pre-registered sample is ${need} per arm; smallest arm has ${minN}. Reading the result now would be peeking` };
   let best = null, breach = null;
+  const missingGuardrails = [];
+  const guardrails = spec.metrics.filter((m) => m.role === 'guardrail');
   for (const { m, row } of out_) {
     for (const [k, inf] of Object.entries(row.inference || {})) {
+      if (!inf) continue;
       const down = m.direction === 'down';
       if (m.role === 'guardrail') {
         const worse = down ? inf.ci_low > 0 : inf.ci_high < 0;
         if (worse) breach = { metric: m.event, variant: k, lift: inf.lift, ci: [inf.ci_low, inf.ci_high] };
       } else if (m.role === 'primary') {
         const good = inf.chance_to_win >= 0.95 && (down ? inf.ci_high < 0 : inf.ci_low > 0);
-        if (good && (!best || inf.chance_to_win > best.chance_to_win)) best = { variant: k, chance_to_win: inf.chance_to_win, lift: inf.lift, ci: [inf.ci_low, inf.ci_high] };
+        if (!good || !spec.variants.some((variant) => variant.key === k)) continue;
+        const missing = guardrails.filter((metric) => {
+          const guardrail = aligned.find(({ m }) => m.name === metric.name);
+          return !hasGuardrailEvidence(metric, guardrail?.row, k, Math.max(50, need ?? 0));
+        });
+        if (missing.length) {
+          missingGuardrails.push(...missing.map((metric) => `${metric.name} for ${k}`));
+        } else if (!best || inf.chance_to_win > best.chance_to_win) {
+          best = { variant: k, chance_to_win: inf.chance_to_win, lift: inf.lift, ci: [inf.ci_low, inf.ci_high] };
+        }
       }
     }
   }
   if (breach) return { verdict: 'guardrail_breach', reason: `${breach.metric} got worse for ${breach.variant}`, guardrail: breach };
   if (best) return { verdict: 'winner', winner: best.variant, reason: `${(best.chance_to_win * 100).toFixed(1)}% chance to beat control, lift ${(best.lift * 100).toFixed(1)}%, 95% interval ${(best.ci[0] * 100).toFixed(1)}%..${(best.ci[1] * 100).toFixed(1)}%` };
+  if (missingGuardrails.length) return { verdict: 'incomplete_results', reason: `missing guardrail evidence: ${missingGuardrails.join(', ')}` };
   return { verdict: 'inconclusive', reason: 'the interval still crosses zero or the chance to win is below 95%: say so plainly; more traffic is the only fix' };
 }
 
