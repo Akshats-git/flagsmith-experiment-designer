@@ -61,7 +61,7 @@ The scripted `fx` flow (no agent) against a Flagsmith Cloud project with Develop
 
 The Cloud run found two bugs that local testing missed, and both are fixed. `rehearse` refused to replace the idle experiment `create` had left. And Cloud can't `complete` a never-started experiment, so `rehearse` now deletes it. The managed warehouse received events within the same run, and the environment document showed no lag.
 
-**Demo video (2:31, with voice and captions):** [demo.mp4](https://github.com/Akshats-git/flagsmith-experiment-designer/releases/download/v1.0-demo/demo.mp4), a captioned replay typeset from the recorded output of the run below (not a screen capture). Source: [demo-video/](demo-video/).
+**Demo video (2:27, voiced and captioned):** [demo.mp4](https://github.com/Akshats-git/flagsmith-experiment-designer/releases/download/v1.0-demo/demo.mp4), a captioned replay typeset from the recorded output of the run below (not a screen capture). Source: [demo-video/](demo-video/).
 
 ## One interactive run on Cloud (Nov 29, 2026)
 

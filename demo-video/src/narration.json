@@ -3,17 +3,17 @@
   {
    "text": "Most A/B tests fail before the first visitor.",
    "file": "audio/s0_0.wav",
-   "dur": 3.48
+   "dur": 2.97
   },
   {
    "text": "You only find out a week later, when the results page is empty.",
    "file": "audio/s0_1.wav",
-   "dur": 3.82
+   "dur": 3.69
   },
   {
    "text": "Here, a rehearsal caught exactly that: four hundred identities for two hundred visitors, and no conversions joined.",
    "file": "audio/s0_2.wav",
-   "dur": 7.23
+   "dur": 6.83
   },
   {
    "text": "This is Flagsmith Experiment Designer. Measure twice, launch once.",
@@ -25,119 +25,119 @@
   {
    "text": "I give Claude Code just one sentence.",
    "file": "audio/s1_0.wav",
-   "dur": 2.64
+   "dur": 2.15
   },
   {
    "text": "Test the free-shipping progress bar in the cart. Rehearse in Development, then launch to ten percent of Production.",
    "file": "audio/s1_1.wav",
-   "dur": 6.95
+   "dur": 6.55
   }
  ],
  [
   {
    "text": "First, it reads the code.",
    "file": "audio/s2_0.wav",
-   "dur": 1.94
+   "dur": 1.56
   },
   {
    "text": "It finds a bug. The visitor id is never saved, so every request looks like a new person. It fixes that.",
    "file": "audio/s2_1.wav",
-   "dur": 6.97
+   "dur": 6.87
   },
   {
    "text": "Then it shows me a plan. It reuses the shop's own order event, and adds a value metric and a guardrail on payment failures.",
    "file": "audio/s2_2.wav",
-   "dur": 7.72
+   "dur": 7.49
   },
   {
    "text": "It is also honest. At ten percent, this test needs about one hundred eighty-nine days, and the baseline is only a guess.",
    "file": "audio/s2_3.wav",
-   "dur": 7.49
+   "dur": 7.57
   },
   {
    "text": "Nothing is created until I say yes.",
    "file": "audio/s2_4.wav",
-   "dur": 2.24
+   "dur": 2.37
   }
  ],
  [
   {
    "text": "After my yes, it creates the flag, the variants, and the experiment, all at zero percent.",
    "file": "audio/s3_0.wav",
-   "dur": 6.22
+   "dur": 5.35
   },
   {
    "text": "Then it makes a small change to the app, and the lint check passes.",
    "file": "audio/s3_1.wav",
-   "dur": 3.8
+   "dur": 3.5
   }
  ],
  [
   {
    "text": "Now the rehearsal. It runs the real app against Development, with made-up shoppers.",
    "file": "audio/s4_0.wav",
-   "dur": 4.89
+   "dur": 5.1
   },
   {
    "text": "Then it reads Flagsmith's own results. No errors in five hundred ninety-six requests, and both groups are exposed.",
    "file": "audio/s4_1.wav",
-   "dur": 7.49
+   "dur": 7.13
   },
   {
    "text": "Two hundred visitors, two hundred identities. None of the fifty bystanders were exposed.",
    "file": "audio/s4_2.wav",
-   "dur": 5.6
+   "dur": 5.4
   },
   {
    "text": "Every metric joins, even the guardrail. Only then does it write a receipt for this exact plan.",
    "file": "audio/s4_3.wav",
-   "dur": 5.56
+   "dur": 5.91
   }
  ],
  [
   {
    "text": "Production is the second gate. Without that receipt, the launch is refused.",
    "file": "audio/s5_0.wav",
-   "dur": 4.35
+   "dur": 4.37
   },
   {
    "text": "I say yes, and it goes live at ten percent.",
    "file": "audio/s5_1.wav",
-   "dur": 2.86
+   "dur": 2.73
   },
   {
    "text": "Then it checks what production really serves, using probes that store nothing. Thirty-four of two hundred ninety were enrolled.",
    "file": "audio/s5_2.wav",
-   "dur": 7.4
+   "dur": 7.17
   },
   {
    "text": "It also prints the rollback command. I used it afterwards, and every probe went back to control.",
    "file": "audio/s5_3.wav",
-   "dur": 6.08
+   "dur": 5.63
   }
  ],
  [
   {
    "text": "The whole run took about seven hundred seventy-six thousand tokens, and twenty-eight cents.",
    "file": "audio/s6_0.wav",
-   "dur": 4.76
+   "dur": 4.99
   },
   {
    "text": "In our benchmark, the same job without the skill used three to five times more tokens.",
    "file": "audio/s6_1.wav",
-   "dur": 5.35
+   "dur": 5.03
   },
   {
    "text": "One honest note: the agent without the skill also fixed the visitor id bug. The real gain is a better experiment, with fewer tokens.",
    "file": "audio/s6_2.wav",
-   "dur": 8.35
+   "dur": 8.55
   }
  ],
  [
   {
    "text": "The code and the numbers are on GitHub. Thanks for watching.",
    "file": "audio/s7_0.wav",
-   "dur": 3.33
+   "dur": 3.46
   }
  ]
 ]
