@@ -25,7 +25,7 @@ Answer **yes** at GATE 1 (plan) and GATE 2 (launch). At the end, run `/cost` and
 | 0:55-1:20 | Flagsmith **Features**: `cart_progress_bar` with the keyed variant; **Experiments** (Development) with 3 metrics. Code diff (~15 lines). `lint` all ✓ | "Flag, keyed variants, metrics: created at 0%. Minimal diff." |
 | 1:20-1:55 | `fx rehearse` line by line: 200/200 identities, both arms, **0 of 50 bystanders exposed**, every metric joined incl. the guardrail → receipt. Development experiment page showing exposures. | "It runs the real app against Development with synthetic shoppers and reads Flagsmith's own data. Pass gives a receipt for this plan and this code." |
 | 1:55-2:20 | **GATE 2** → `fx launch`: `live ✓ N of 300 probes enrolled (~10%)`, rollback line. Production Experiments page: running at 10%. | "Launch is refused without the receipt. Then it probes production with flagsmith eval to confirm 10% really get the test." |
-| 2:20-2:50 | Numbers card: this run's tokens (from `/cost`), with vs without skill (scenario 1: 8/8 vs 6/8, 0.71M vs 1.96M tokens; scenario 2 from `bench/results-login.md`), "caught in e2e: visitor id, over-exposure, sign-in id switch, case typo" | "Built for Flagsmith's experimentation skill slot. Numbers and caveats in the README." |
+| 2:20-2:50 | Numbers card: this run's tokens (from `/cost`), with vs without skill (shop: 9/9 vs 7/9 checks, 0.53M vs 2.76M tokens; login: 9/9 vs 6/9, 0.59M vs 1.99M; medians of 3 runs, see README), "caught in e2e: visitor id, over-exposure, sign-in id switch, case typo" | "Built for Flagsmith's experimentation skill slot. Numbers and caveats in the README." |
 
 Cut the waits (rehearsal ~60-80 s) but keep a timestamp visible so it's clear nothing was faked.
 
