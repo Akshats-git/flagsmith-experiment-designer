@@ -61,6 +61,8 @@ The scripted `fx` flow (no agent) against a Flagsmith Cloud project with Develop
 
 The Cloud run found two bugs that local testing missed, and both are fixed. `rehearse` refused to replace the idle experiment `create` had left. And Cloud can't `complete` a never-started experiment, so `rehearse` now deletes it. The managed warehouse received events within the same run, and the environment document showed no lag.
 
+**Demo video (2:48):** [demo.mp4](https://github.com/Akshats-git/flagsmith-experiment-designer/releases/download/v1.0-demo/demo.mp4), a captioned replay typeset from the recorded output of the run below (not a screen capture). Source: [demo-video/](demo-video/).
+
 ## One interactive run on Cloud (Nov 29, 2026)
 
 A real Claude Code session (Sonnet 5.5) was given one sentence, and a person approved the plan and the launch. It fixed the visitor-id bug, wrote the plan, rehearsed in Development (200/200 identities, 0 of 50 bystanders exposed, all three metrics joined) and launched at 10% (live probes: 34 of 290 enrolled, 11.7%). **Total 776,469 tokens (output 5,854), $0.28, 14 model calls, 1 min of model time**, as reported by `/cost`. It also told the human that at 10% this test needs about 189 days, and that its 30% baseline was an assumption. Full record and trimmed output: [docs/demo-run.md](docs/demo-run.md). An earlier take of the same prompt found two bugs (a crash on a failed probe, a "mean" label that was a sum), fixed before this run.
