@@ -570,7 +570,7 @@ async function probe(spec, key, n) {
   const got = [];
   for (let i = 0; i < n; i += 10) {
     const batch = await Promise.all(Array.from({ length: Math.min(10, n - i) }, (_, j) => execFileP(['eval', spec.flag, '--identity', `${tag}-${i + j}`, '-e', key, '--json', ...projArgs(spec)])));
-    for (const b of batch) { try { got.push(JSON.parse(b)); } catch { /* failed probe */ } }
+    for (const b of batch) { try { const g = b && JSON.parse(b); if (g) got.push(g); } catch { /* failed probe */ } }
   }
   return got;
 }
