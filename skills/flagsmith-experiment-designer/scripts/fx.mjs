@@ -544,7 +544,7 @@ async function cmdRehearse() {
     const rowsJ = metricRows(key, expId, spec, res).map(({ m, row }) => {
       const sum = row ? Object.values(row.variants || {}).reduce((a, v) => a + (v.sum || 0), 0) : 0;
       const label = `${m.role}:${m.event}/${m.aggregation}`;
-      if (driven.has(m.event)) return { ok: sum > 0, text: `${label} ${sum > 0 ? +sum.toFixed(2) : '0 (no conversions joined to an exposure)'}` };
+      if (driven.has(m.event)) return { ok: sum > 0, text: `${label} joined ${sum > 0 ? "total " + +sum.toFixed(2) : '0 (no conversions joined to an exposure)'}` };
       if (excused[m.event]) return { ok: true, text: `${label} not rehearsed (${excused[m.event]})` };
       return { ok: false, text: `${label} not exercised: add the step that emits it to drive.session[].expects, or drive.unverified {"${m.event}": "<why>"}` };
     });
